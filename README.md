@@ -132,6 +132,29 @@ The general three-variable solver now has two complementary engines:
 - **Optional 3-descent** requests a 3-Selmer rank through SageMath when a licensed Magma runtime is configured. Absence of Magma is returned as `unavailable`, never silently promoted to a proof.
 - **Elliptic-fiber certificates** record the exact map, Weierstrass coefficients, discriminant, nonsingularity, reported curve points, attributed descent evidence, and a canonical SHA-256 digest.
 
+### Integer-constrained coordinates and gcd side conditions
+
+The ℚ exact engines accept side conditions, either from the **Side conditions** checkboxes in `/app` or as `/api/diophantine` query parameters:
+
+| Parameter | Meaning |
+|---|---|
+| `integer_coords=n,x` | Scan every integer of the `n` and `x` intervals instead of fractions of height ≤ `H` (no height cap). An integer-constrained solved coordinate keeps only integer roots. |
+| `coprime=n,x` | Keep only points with `gcd(n, x) = 1`. Separate several pairs with `;`. In **ℤ fast** mode the streamed integer results are filtered. |
+
+With side conditions, a single exhaustive box projection is used: the free coordinate is solved exactly over ℚ with no magnitude bound for every admissible integer assignment. When every scanned coordinate is an integer and the solved coordinate occurs quadratically, `integer_box_search.py` runs a vectorised quadratic-residue sieve (moduli 64, 63, 65, 11, …, 47) over the discriminant, so only a tiny fraction of assignments reach exact big-integer arithmetic. Every survivor is accepted only after an exact perfect-square test and an exact substitution into the original equation. Integers are visited smallest `|value|` first. A completed run is exhaustive for the displayed box.
+
+Example: rational `y` with coprime integers `n, x`:
+
+```text
+y^2 = 1 + (36n^3 + 54n^2 + 27n - 58)/(x(6n+3+x)^2)
+```
+
+```text
+/app?eq=y%5E2%20%3D%201%20%2B%20(36n%5E3%20%2B%2054n%5E2%20%2B%2027n%20-%2058)%2F(x(6n%2B3%2Bx)%5E2)&n_min=-1000&n_max=1000&x_min=-1000&x_max=1000&point_type=all&integer_coords=n,x&coprime=n,x
+```
+
+Inside `|n|, |x| ≤ 1000` this returns `(2, −5, 0)`, `(13, −144, ±695/756)`, `(−58, 531, ±221/279)` and `(−403, −225, ±2503/1584)`. Because the RHS is `1 + N/(x(6n+3+x)²)`, write the denominator in brackets: `a/x(b)^2` follows normal precedence and means `(a/x)·b²`. A variable or `)` directly before `(` is read as multiplication, so `x(6n+3+x)` is accepted.
+
 The solved coordinate has no magnitude bound. For example, a linear equation can return an 80-digit rational coordinate even when its displayed interval is small; Python integers, `Fraction`, and SymPy's exact rational polynomial routines are used throughout. Linear and quadratic roots have dedicated exact paths, while higher-degree polynomials use exact rational-root factorization. Rational-polynomial equations are combined over a common denominator, solved through the exact numerator, and checked against the original denominator so poles never become false solutions. Every candidate is independently substituted back into the original equation before it is streamed.
 
 A completed projection run is exhaustive inside the displayed height box for the two enumerated coordinates and for every rational root of the solved coordinate. The eqref{1.71} catalog replay is exhaustive only for the embedded published rows inside the displayed `n/x` intervals. Birational, Mordell–Weil, Sage-generated, and eqref{1.71} lattice results extend the height box but remain candidate generation. Rank equality is displayed only when an attributed external descent reports matching lower and upper bounds. Certificate replay independently checks payload integrity, discriminants, nonsingularity, and point membership, but does not re-prove SageMath or Magma's descent computation. Timeouts and result caps are reported as incomplete. This is a meaningful finite guarantee—not a claim that arbitrary Diophantine equations are decidable.

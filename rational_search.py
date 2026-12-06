@@ -19,6 +19,13 @@ from itertools import product
 from math import gcd, isqrt
 from typing import Iterator, Mapping, Sequence
 
+from integer_box_search import (
+    IntegerScanValues,
+    QuadraticIntegerBoxSearch,
+    iter_scan_product,
+    scan_size,
+)
+
 from sympy import (
     Poly,
     QQ,
@@ -1453,20 +1460,59 @@ class ExactRationalPlan:
     polynomial_degree: int
     height: int
     bounds: Mapping[Symbol, tuple[int, int]]
+    integer_variables: frozenset = frozenset()
+    coprime_pairs: tuple[tuple[Symbol, Symbol], ...] = ()
+    coefficient_expressions: tuple = ()
 
     @property
     def candidate_count(self) -> int:
         count = 1
         for values in self.scan_values:
-            count *= len(values)
+            count *= scan_size(values)
         return count
+
+    def scan_size(self, variable: Symbol) -> int:
+        return scan_size(self.scan_values[self.scan_variables.index(variable)])
+
+    @property
+    def has_constraints(self) -> bool:
+        return bool(self.integer_variables or self.coprime_pairs)
 
     def assignments(self) -> Iterator[dict[Symbol, Fraction]]:
         if not self.scan_variables:
             yield {}
             return
-        for values in product(*self.scan_values):
+        lazy = any(
+            isinstance(values, IntegerScanValues) for values in self.scan_values
+        )
+        # itertools.product materialises its inputs, which is fine for height
+        # boxes but not for integer intervals that may be astronomically long.
+        combinations = (
+            iter_scan_product(self.scan_values)
+            if lazy
+            else product(*self.scan_values)
+        )
+        for values in combinations:
             yield dict(zip(self.scan_variables, values))
+
+    def assignment_admissible(self, assignment: Mapping[Symbol, Fraction]) -> bool:
+        """Cheap pre-check of constraints that involve only scanned values."""
+        for first, second in self.coprime_pairs:
+            if first in assignment and second in assignment:
+                if not _coprime_integers(assignment[first], assignment[second]):
+                    return False
+        return True
+
+    def satisfies_constraints(self, point: Mapping[Symbol, Fraction]) -> bool:
+        """Integrality and coprimality side conditions on a complete point."""
+        for variable in self.integer_variables:
+            value = point.get(variable)
+            if value is not None and Fraction(value).denominator != 1:
+                return False
+        for first, second in self.coprime_pairs:
+            if not _coprime_integers(point.get(first), point.get(second)):
+                return False
+        return True
 
     def roots_for(
         self,
@@ -1479,6 +1525,77 @@ class ExactRationalPlan:
         )
         return rational_roots(coefficients, self.solve_variable)
 
+    def integer_quadratic_search(self) -> QuadraticIntegerBoxSearch | None:
+        """Vectorised sieve when every scanned coordinate is an integer.
+
+        Applies when the solved coordinate occurs with degree exactly two and
+        all scanned coordinates are integer-constrained. Returns ``None`` when
+        the generic per-assignment path must be used instead.
+        """
+        if (
+            not self.scan_variables
+            or self.polynomial_degree != 2
+            or len(self.coefficient_expressions) != 3
+            or any(
+                not isinstance(values, IntegerScanValues)
+                for values in self.scan_values
+            )
+        ):
+            return None
+        try:
+            rational_terms = []
+            for expression in self.coefficient_expressions:
+                if expression == 0:
+                    rational_terms.append(())
+                    continue
+                rational_terms.append(tuple(
+                    (
+                        tuple(int(exponent) for exponent in monomial),
+                        Fraction(int(coefficient.p), int(coefficient.q)),
+                    )
+                    for monomial, coefficient in Poly(
+                        expression,
+                        *self.scan_variables,
+                        domain=QQ,
+                    ).terms()
+                ))
+        except Exception:  # noqa: BLE001
+            return None
+        common_denominator = 1
+        for terms in rational_terms:
+            for _, coefficient in terms:
+                common_denominator = (
+                    common_denominator
+                    * coefficient.denominator
+                    // gcd(common_denominator, coefficient.denominator)
+                )
+        integer_terms = tuple(
+            tuple(
+                (
+                    monomial,
+                    int(coefficient * common_denominator),
+                )
+                for monomial, coefficient in terms
+            )
+            for terms in rational_terms
+        )
+        index = {
+            variable: position
+            for position, variable in enumerate(self.scan_variables)
+        }
+        coprime_indices = tuple(
+            (index[first], index[second])
+            for first, second in self.coprime_pairs
+            if first in index and second in index
+        )
+        return QuadraticIntegerBoxSearch(
+            bounds=tuple(
+                (values.lower, values.upper) for values in self.scan_values
+            ),
+            coefficients=integer_terms,  # type: ignore[arg-type]
+            coprime_pairs=coprime_indices,
+        )
+
     def verifies(self, point: Mapping[Symbol, Fraction]) -> bool:
         """Independently substitute a point using exact rational arithmetic."""
         arguments = [point[variable] for variable in self.equation_variables]
@@ -1489,23 +1606,65 @@ class ExactRationalPlan:
 
     def scope(self) -> str:
         if self.scan_variables:
-            scanned = ", ".join(str(variable) for variable in self.scan_variables)
-            scan_text = (
-                f"Every reduced rational value of {scanned} inside the configured "
-                f"intervals with max(|numerator|, denominator) <= {self.height}"
-            )
+            integer_scanned = [
+                str(variable)
+                for variable in self.scan_variables
+                if isinstance(
+                    self.scan_values[self.scan_variables.index(variable)],
+                    IntegerScanValues,
+                )
+            ]
+            rational_scanned = [
+                str(variable)
+                for variable in self.scan_variables
+                if str(variable) not in integer_scanned
+            ]
+            parts = []
+            if integer_scanned:
+                parts.append(
+                    f"Every integer value of {', '.join(integer_scanned)} "
+                    "inside the configured intervals (no height cap)"
+                )
+            if rational_scanned:
+                parts.append(
+                    "every reduced rational value of "
+                    f"{', '.join(rational_scanned)} inside the configured "
+                    f"intervals with max(|numerator|, denominator) <= "
+                    f"{self.height}"
+                )
+            scan_text = "; ".join(parts)
+            scan_text = scan_text[0].upper() + scan_text[1:]
         else:
             scan_text = "The equation has no enumerated coordinate"
+        root_kind = (
+            "integer"
+            if self.solve_variable in self.integer_variables
+            else "rational"
+        )
         scope = (
-            f"{scan_text}; for each assignment, every rational "
+            f"{scan_text}; for each assignment, every {root_kind} "
             f"{self.solve_variable}-root is solved exactly with no magnitude bound."
         )
+        if self.coprime_pairs:
+            scope += " Only points with " + ", ".join(
+                f"gcd({first}, {second}) = 1"
+                for first, second in self.coprime_pairs
+            ) + " are kept."
         if self.has_variable_denominator:
             scope += (
                 " Rational denominators are cleared symbolically and every "
                 "original denominator pole is excluded."
             )
         return scope
+
+
+def _coprime_integers(first, second) -> bool:
+    if first is None or second is None:
+        return False
+    first, second = Fraction(first), Fraction(second)
+    if first.denominator != 1 or second.denominator != 1:
+        return False
+    return gcd(first.numerator, second.numerator) == 1
 
 
 def build_exact_rational_plan(
@@ -1515,8 +1674,16 @@ def build_exact_rational_plan(
     height: int,
     preferred_solve_variable: Symbol | None = None,
     integral_priority_variable: Symbol | None = None,
+    integer_variables: frozenset = frozenset(),
+    coprime_pairs: Sequence[tuple[Symbol, Symbol]] = (),
 ) -> ExactRationalPlan:
-    """Compile an exact-rational projection for a rational polynomial."""
+    """Compile an exact-rational projection for a rational polynomial.
+
+    Variables in ``integer_variables`` are scanned over every integer of their
+    interval (not by height) and, when solved, keep only integer roots.
+    ``coprime_pairs`` restricts output to points with gcd(first, second) = 1.
+    """
+    integer_variables = frozenset(integer_variables)
     active_variables = tuple(
         variable for variable in variables if variable in expression.free_symbols
     )
@@ -1538,10 +1705,17 @@ def build_exact_rational_plan(
         ) from exc
 
     candidate_values = {
-        variable: tuple(reduced_rationals(*bounds[variable], height))
+        variable: (
+            IntegerScanValues(*bounds[variable])
+            if variable in integer_variables
+            else tuple(reduced_rationals(*bounds[variable], height))
+        )
         for variable in active_variables
     }
-    if integral_priority_variable in candidate_values:
+    if (
+        integral_priority_variable in candidate_values
+        and integral_priority_variable not in integer_variables
+    ):
         candidate_values[integral_priority_variable] = tuple(
             sorted(
                 candidate_values[integral_priority_variable],
@@ -1559,8 +1733,9 @@ def build_exact_rational_plan(
     ]
     if not feasible_solve_variables:
         raise ExactRationalSearchError(
-            "At least two configured intervals contain no rational value at "
-            "this height. Increase H or widen the intervals."
+            "At least two configured intervals contain no admissible value "
+            "(no integer, or no rational at this height). Increase H or widen "
+            "the intervals."
         )
 
     if preferred_solve_variable is not None:
@@ -1580,7 +1755,10 @@ def build_exact_rational_plan(
             feasible_solve_variables,
             key=lambda variable: (
                 degrees[variable],
-                -len(candidate_values[variable]),
+                # Solving a free coordinate keeps integer-constrained
+                # coordinates in the exhaustive scan box.
+                variable in integer_variables,
+                -scan_size(candidate_values[variable]),
                 preference.get(str(variable), 3),
             ),
         )
@@ -1613,6 +1791,9 @@ def build_exact_rational_plan(
         polynomial_degree=degrees[solve_variable],
         height=height,
         bounds=bounds,
+        integer_variables=integer_variables,
+        coprime_pairs=tuple(coprime_pairs),
+        coefficient_expressions=tuple(coefficient_expressions),
     )
 
 

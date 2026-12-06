@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import unittest
 from fractions import Fraction
 
@@ -630,6 +631,120 @@ class ExactRationalEndpointTests(unittest.TestCase):
         events = read_sse(response)
         error = next(event for event in events if event["type"] == "error")
         self.assertIn("unclosed", error["message"])
+
+
+COPRIME_SQUARE_EQUATION = (
+    "y^2 = 1 + (36n^3 + 54n^2 + 27n - 58)/(x(6n+3+x)^2)"
+)
+
+
+class IntegerConstrainedEndpointTests(unittest.TestCase):
+    """Integer n, x with gcd(n, x) = 1 and y solved exactly over Q."""
+
+    def setUp(self):
+        self.client = app.test_client()
+
+    def _run(self, **overrides):
+        query = {
+            "eq": COPRIME_SQUARE_EQUATION,
+            "n_min": "-60",
+            "n_max": "60",
+            "x_min": "-600",
+            "x_max": "600",
+            "point_type": "all",
+            "projection_mode": "all",
+            "deep_engine": "off",
+            "integer_coords": "n,x",
+            "coprime": "n,x",
+            "solution_limit": "100",
+        }
+        query.update(overrides)
+        events = read_sse(self.client.get("/api/diophantine", query_string=query))
+        solutions = {
+            (solution["n"], solution["x"], solution["y"])
+            for event in events
+            if event["type"] == "solutions"
+            for solution in event["data"]
+        }
+        return events, solutions
+
+    def test_implicit_bracket_multiplication_parses(self):
+        self.assertEqual(
+            parse_general_eq(COPRIME_SQUARE_EQUATION),
+            parse_general_eq(
+                "y**2 = 1 + (36*n**3 + 54*n**2 + 27*n - 58)"
+                "/(x*(6*n + 3 + x)**2)"
+            ),
+        )
+
+    def test_full_integer_box_with_gcd_condition(self):
+        events, solutions = self._run()
+        start = next(event for event in events if event["type"] == "start")
+        done = next(event for event in events if event["type"] == "done")
+        self.assertTrue(start["integer_sieve"])
+        self.assertEqual(start["integer_coords"], ["n", "x"])
+        self.assertEqual(start["coprime"], ["n,x"])
+        self.assertEqual(start["solve_variable"], "y")
+        self.assertTrue(done["complete"])
+        self.assertGreaterEqual(done["candidate_pairs_checked"], 121 * 1201)
+        in_box = {
+            point
+            for point in solutions
+            if -60 <= int(point[0]) <= 60 and -600 <= int(point[1]) <= 600
+        }
+        for point in solutions:
+            self.assertEqual(math.gcd(int(point[0]), int(point[1])), 1)
+        self.assertEqual(
+            in_box,
+            {
+                ("2", "-5", "0"),
+                ("13", "-144", "695/756"),
+                ("13", "-144", "-695/756"),
+                ("-58", "531", "221/279"),
+                ("-58", "531", "-221/279"),
+            },
+        )
+
+    def test_without_gcd_condition_keeps_non_coprime_pairs(self):
+        _, solutions = self._run(coprime="")
+        self.assertIn(("2", "16", "63/62"), solutions)
+        self.assertIn(("2", "-36", "62/63"), solutions)
+        self.assertIn(("2", "-20", "0"), solutions)
+
+    def test_integer_mode_stream_is_filtered_by_gcd(self):
+        events, solutions = self._run(
+            point_type="integer",
+            integer_coords="",
+            n_min="2",
+            n_max="2",
+            x_min="-40",
+            x_max="20",
+            y_min="-5",
+            y_max="5",
+        )
+        self.assertTrue(any(event["type"] == "done" for event in events))
+        self.assertNotIn(("2", "-20", "0"), solutions)
+        for point in solutions:
+            self.assertEqual(math.gcd(int(point[0]), int(point[1])), 1)
+
+    def test_invalid_coprime_spec_is_rejected(self):
+        events, _ = self._run(coprime="n,n")
+        error = next(event for event in events if event["type"] == "error")
+        self.assertIn("coprime", error["message"])
+
+    def test_plan_scans_every_integer_without_height_cap(self):
+        plan = build_exact_rational_plan(
+            parse_general_eq(COPRIME_SQUARE_EQUATION),
+            (n, x, y),
+            {n: (-1000, 1000), x: (-1000, 1000), y: (-1, 1)},
+            1,
+            integer_variables=frozenset({n, x}),
+            coprime_pairs=((n, x),),
+        )
+        self.assertEqual(plan.solve_variable, y)
+        self.assertEqual(plan.candidate_count, 2001 * 2001)
+        self.assertIsNotNone(plan.integer_quadratic_search())
+        self.assertIn("Every integer value of n, x", plan.scope())
 
 
 if __name__ == "__main__":
