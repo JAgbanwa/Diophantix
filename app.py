@@ -192,6 +192,110 @@ def _validate_coordinate_bounds(
         )
 
 
+_COORDINATE_SYMBOLS = {"n": n_sym, "x": x_sym, "y": y_sym}
+
+
+def _parse_coordinate_set(raw, label: str) -> frozenset:
+    """Parse a comma-separated subset of n, x, y (e.g. ``n,x``)."""
+    names = [
+        part.strip().lower()
+        for part in str(raw or "").replace(";", ",").split(",")
+        if part.strip()
+    ]
+    unknown = sorted(set(names) - set(_COORDINATE_SYMBOLS))
+    if unknown:
+        raise ValueError(
+            f"{label} accepts only n, x and y; received {', '.join(unknown)}."
+        )
+    return frozenset(_COORDINATE_SYMBOLS[name] for name in names)
+
+
+def _parse_coprime_pairs(raw) -> tuple:
+    """Parse gcd side conditions such as ``n,x`` or ``n,x;x,y``."""
+    pairs = []
+    for chunk in str(raw or "").split(";"):
+        names = [part.strip().lower() for part in chunk.split(",") if part.strip()]
+        if not names:
+            continue
+        if (
+            len(names) != 2
+            or names[0] == names[1]
+            or any(name not in _COORDINATE_SYMBOLS for name in names)
+        ):
+            raise ValueError(
+                "coprime must list pairs of distinct coordinates, e.g. "
+                "coprime=n,x (separate several pairs with ';')."
+            )
+        pair = (_COORDINATE_SYMBOLS[names[0]], _COORDINATE_SYMBOLS[names[1]])
+        if pair not in pairs and pair[::-1] not in pairs:
+            pairs.append(pair)
+    return tuple(pairs)
+
+
+def _filter_coprime_solution_stream(events, coprime_pairs):
+    """Drop streamed integer solutions that violate gcd side conditions.
+
+    Used for the legacy vectorised integer engine, whose many emission points
+    all share the SSE frame format. Solution counts in progress and done
+    frames are corrected to the filtered totals.
+    """
+
+    def keep(solution: dict) -> bool:
+        for first, second in coprime_pairs:
+            try:
+                a_value = Fraction(str(solution[str(first)]))
+                b_value = Fraction(str(solution[str(second)]))
+            except (KeyError, ValueError, ZeroDivisionError):
+                return False
+            if a_value.denominator != 1 or b_value.denominator != 1:
+                return False
+            if math.gcd(a_value.numerator, b_value.numerator) != 1:
+                return False
+        return True
+
+    removed = 0
+    kept_n: list[str] = []
+    kept_seen: set[str] = set()
+    for frame in events:
+        if not frame.startswith("data: {"):
+            yield frame
+            continue
+        try:
+            payload = json.loads(frame[len("data: "):])
+        except (ValueError, TypeError):
+            yield frame
+            continue
+        kind = payload.get("type")
+        if kind == "solutions":
+            data = payload.get("data") or []
+            filtered = [solution for solution in data if keep(solution)]
+            removed += len(data) - len(filtered)
+            for solution in filtered:
+                n_display = str(solution.get("n"))
+                if n_display not in kept_seen:
+                    kept_seen.add(n_display)
+                    kept_n.append(n_display)
+            if not filtered:
+                continue
+            payload["data"] = filtered
+        elif kind == "progress" and isinstance(payload.get("solutions"), int):
+            payload["solutions"] = max(0, payload["solutions"] - removed)
+        elif kind == "done":
+            if isinstance(payload.get("total_solutions"), int):
+                payload["total_solutions"] = max(
+                    0, payload["total_solutions"] - removed
+                )
+            if "n_with_solutions" in payload:
+                payload["n_with_solutions"] = kept_n
+            payload["coprime"] = [
+                f"{first},{second}" for first, second in coprime_pairs
+            ]
+        else:
+            yield frame
+            continue
+        yield f"data: {json.dumps(payload)}\n\n"
+
+
 def _run_deep_elliptic_search(
     plan,
     base_points,
@@ -595,6 +699,10 @@ def parse_general_eq(raw: str):
     raw = _normalize_mixed_math_input(raw).replace("^", "**")
     # Implicit multiplication: 2x → 2*x, 3y → 3*y, 2(x+1) → 2*(x+1)
     raw = re.sub(r'(\d)([A-Za-z(])', r'\1*\2', raw)
+    # Variable or closing bracket before "(": x(6n+3+x) → x*(6n+3+x),
+    # (a)(b) → (a)*(b). Function names such as max( are left untouched.
+    raw = re.sub(r'(?<![A-Za-z_0-9])([nxy])\s*\(', r'\1*(', raw)
+    raw = re.sub(r'\)\s*\(', ')*(', raw)
     if len(raw) > _MAX_MATH_INPUT_LENGTH:
         raise ValueError("Equation too long (max 5,000 characters).")
     if _FORBIDDEN.search(raw):
@@ -1989,6 +2097,11 @@ def api_diophantine():  # noqa: C901
         )
         if point_type not in {"integer", "rational", "all"}:
             raise ValueError("point_type must be integer, rational, or all.")
+        integer_coords = _parse_coordinate_set(
+            request.args.get("integer_coords", ""),
+            "integer_coords",
+        )
+        coprime_pairs = _parse_coprime_pairs(request.args.get("coprime", ""))
         if projection_mode not in {"adaptive", "all"}:
             raise ValueError("projection_mode must be adaptive or all.")
         if deep_engine not in _DEEP_ENGINES:
@@ -2036,6 +2149,7 @@ def api_diophantine():  # noqa: C901
         # Recognized families also enter here for integer-only requests so
         # their exact catalog/curve engines supersede infeasible box scans.
         # ══════════════════════════════════════════════════════════════════════
+        constrained = bool(integer_coords or coprime_pairs)
         if point_type in {"rational", "all"} or eq171_recognized:
             from fractions import Fraction  # noqa: PLC0415
 
@@ -2055,7 +2169,26 @@ def api_diophantine():  # noqa: C901
                         rational_height,
                     )
                 )
-                if projection_mode == "all":
+                if constrained:
+                    # Integer/coprime side conditions: one exhaustive box
+                    # projection. Integer-constrained coordinates are scanned
+                    # over every integer in their interval and the remaining
+                    # coordinate is solved exactly, so further projections
+                    # cannot add points inside the requested box.
+                    plans = [
+                        build_exact_rational_plan(
+                            expr,
+                            (n_sym, x_sym, y_sym),
+                            bounds,
+                            rational_height,
+                            integral_priority_variable=(
+                                y_sym if prefer_integer_y else None
+                            ),
+                            integer_variables=integer_coords,
+                            coprime_pairs=coprime_pairs,
+                        )
+                    ]
+                elif projection_mode == "all":
                     projection_order = (
                         (x_sym, n_sym, y_sym)
                         if prefer_integer_y
@@ -2186,6 +2319,25 @@ def api_diophantine():  # noqa: C901
                 )
                 if normalized_square_plan is not None:
                     scope += f" {normalized_square_plan.scope()}"
+            if constrained:
+                constraint_notes = []
+                if integer_coords:
+                    constraint_notes.append(
+                        ", ".join(
+                            sorted(str(variable) for variable in integer_coords)
+                        )
+                        + " restricted to integers"
+                    )
+                constraint_notes.extend(
+                    f"gcd({first}, {second}) = 1"
+                    for first, second in coprime_pairs
+                )
+                scope += (
+                    " Side conditions: "
+                    + "; ".join(constraint_notes)
+                    + ". With side conditions a single exhaustive box "
+                    "projection is used."
+                )
             exclusions = []
             if skip_zero_n:
                 exclusions.append("n = 0")
@@ -2209,7 +2361,22 @@ def api_diophantine():  # noqa: C901
                     if normalized_square_plan is not None
                     else 0
                 )
-            if candidate_count > 5_000_000:
+            integer_sieve_available = (
+                constrained
+                and len(plans) == 1
+                and plans[0].integer_quadratic_search() is not None
+            )
+            if integer_sieve_available and candidate_count > 500_000_000:
+                yield sse({
+                    "type": "warning",
+                    "message": (
+                        f"Integer box contains {candidate_count:,} "
+                        "assignments. The quadratic-residue sieve checks "
+                        "several million per second, smallest |values| "
+                        "first; the server time limit still applies."
+                    ),
+                })
+            elif not integer_sieve_available and candidate_count > 5_000_000:
                 yield sse({
                     "type": "warning",
                     "message": (
@@ -2224,7 +2391,7 @@ def api_diophantine():  # noqa: C901
                 if n_sym in plan.scan_variables:
                     n_scan_count = max(
                         n_scan_count,
-                        len(plan.scan_values[plan.scan_variables.index(n_sym)]),
+                        plan.scan_size(n_sym),
                     )
             yield sse({
                 "type": "start",
@@ -2262,6 +2429,13 @@ def api_diophantine():  # noqa: C901
                 ),
                 "deep_engine_requested": deep_engine,
                 "descent_depth": descent_depth,
+                "integer_coords": sorted(
+                    str(variable) for variable in integer_coords
+                ),
+                "integer_sieve": integer_sieve_available,
+                "coprime": [
+                    f"{first},{second}" for first, second in coprime_pairs
+                ],
                 "eq171_recognized": eq171_recognized,
                 "eq171_catalog_rows": (
                     len(EQ171_CATALOG) if eq171_recognized else 0
@@ -2316,6 +2490,14 @@ def api_diophantine():  # noqa: C901
                     })
                     return
                 defaults[variable] = default
+
+            constraint_plan = plans[0]
+
+            def meets_constraints(point) -> bool:
+                return (
+                    not constrained
+                    or constraint_plan.satisfies_constraints(point)
+                )
 
             t_start = time.monotonic()
             last_hb = t_start
@@ -2427,6 +2609,12 @@ def api_diophantine():  # noqa: C901
                 for generated in eq171_search.points[:eq171_point_budget]:
                     point_key = (generated.n, generated.m, generated.y)
                     if point_key in seen_points:
+                        continue
+                    if not meets_constraints({
+                        n_sym: generated.n,
+                        x_sym: generated.m,
+                        y_sym: generated.y,
+                    }):
                         continue
                     seen_points.add(point_key)
                     solution = {
@@ -2552,6 +2740,8 @@ def api_diophantine():  # noqa: C901
                         continue
                     if point_type == "integer" and not point_is_integral(point):
                         continue
+                    if not meets_constraints(point):
+                        continue
 
                     point_key = (point[n_sym], point[x_sym], point[y_sym])
                     if point_key in seen_points:
@@ -2615,12 +2805,156 @@ def api_diophantine():  # noqa: C901
                 return
 
             for projection_index, plan in enumerate(plans, start=1):
+                fast_search = (
+                    plan.integer_quadratic_search() if constrained else None
+                )
+                if fast_search is not None:
+                    # Vectorised quadratic-residue sieve over an all-integer
+                    # scan box; survivors are solved and verified exactly.
+                    next_progress = progress_step
+                    for examined, hits in fast_search.batches():
+                        assignments_checked += examined
+                        now = time.monotonic()
+                        if now - last_hb >= _KEEPALIVE_SEC:
+                            yield _SSE_KEEPALIVE
+                            last_hb = now
+                        if now - t_start >= _SOFT_TIMEOUT:
+                            if batch:
+                                yield sse({"type": "solutions", "data": batch})
+                            yield emit_done(complete=False, reason="time_limit")
+                            return
+                        for hit in hits:
+                            assignment = {
+                                variable: Fraction(value)
+                                for variable, value in zip(
+                                    plan.scan_variables, hit.scan_values
+                                )
+                            }
+                            if skip_zero_n and assignment.get(n_sym) == 0:
+                                continue
+                            if skip_zero_x and assignment.get(x_sym) == 0:
+                                continue
+                            roots = list(hit.roots)
+                            if hit.infinite_fiber:
+                                infinite_fibers += 1
+                                roots = [Fraction(0)]
+                            if prefer_integer_y and plan.solve_variable == y_sym:
+                                roots.sort(
+                                    key=lambda root: (
+                                        root.denominator != 1,
+                                        max(abs(root.numerator), root.denominator),
+                                        root,
+                                    )
+                                )
+                            for root in roots:
+                                point = {
+                                    n_sym: Fraction(0),
+                                    x_sym: Fraction(0),
+                                    y_sym: Fraction(0),
+                                }
+                                point.update(defaults)
+                                point.update(assignment)
+                                point[plan.solve_variable] = root
+                                if skip_zero_n and point[n_sym] == 0:
+                                    continue
+                                if skip_zero_x and point[x_sym] == 0:
+                                    continue
+                                if (
+                                    point_type == "rational"
+                                    and point_is_integral(point)
+                                ):
+                                    continue
+                                if not plan.satisfies_constraints(point):
+                                    continue
+                                try:
+                                    if not plan.verifies(point):
+                                        continue
+                                except Exception:  # noqa: BLE001
+                                    continue
+                                point_key = (
+                                    point[n_sym], point[x_sym], point[y_sym]
+                                )
+                                if point_key in seen_points:
+                                    continue
+                                seen_points.add(point_key)
+                                solution = {
+                                    "n": format_fraction(point[n_sym]),
+                                    "x": format_fraction(point[x_sym]),
+                                    "y": format_fraction(point[y_sym]),
+                                    "exact": True,
+                                    "projection": str(plan.solve_variable),
+                                    "integer_scan": True,
+                                    "y_integral": point[y_sym].denominator == 1,
+                                }
+                                if hit.infinite_fiber:
+                                    solution["family"] = (
+                                        f"{plan.solve_variable} is arbitrary "
+                                        "on this fiber"
+                                    )
+                                batch.append(solution)
+                                solutions_found += 1
+                                n_display = solution["n"]
+                                if n_display not in n_seen:
+                                    n_seen.add(n_display)
+                                    n_with_solutions.append(n_display)
+                                if len(batch) >= 100:
+                                    yield sse({"type": "solutions", "data": batch})
+                                    batch = []
+                                if solutions_found >= solution_limit:
+                                    if batch:
+                                        yield sse({
+                                            "type": "solutions",
+                                            "data": batch,
+                                        })
+                                    yield emit_done(
+                                        complete=False,
+                                        reason="solution_limit",
+                                    )
+                                    return
+                        if (
+                            assignments_checked >= next_progress
+                            or assignments_checked >= candidate_count
+                        ):
+                            while next_progress <= assignments_checked:
+                                next_progress += progress_step
+                            if batch:
+                                yield sse({"type": "solutions", "data": batch})
+                                batch = []
+                            yield sse({
+                                "type": "progress",
+                                "pct": round(
+                                    100
+                                    * assignments_checked
+                                    / max(1, candidate_count),
+                                    1,
+                                ),
+                                "n": (
+                                    format_fraction(Fraction(
+                                        hits[-1].scan_values[
+                                            plan.scan_variables.index(n_sym)
+                                        ]
+                                    ))
+                                    if hits and n_sym in plan.scan_variables
+                                    else ""
+                                ),
+                                "solutions": solutions_found,
+                                "assignments_checked": assignments_checked,
+                                "projection": str(plan.solve_variable),
+                                "projection_index": projection_index,
+                                "projection_count": len(plans),
+                            })
+                    continue
+
                 for assignment in plan.assignments():
                     assignments_checked += 1
 
                     if skip_zero_n and assignment.get(n_sym) == 0:
                         continue
                     if skip_zero_x and assignment.get(x_sym) == 0:
+                        continue
+                    if constrained and not plan.assignment_admissible(
+                        assignment
+                    ):
                         continue
 
                     now = time.monotonic()
@@ -2684,6 +3018,10 @@ def api_diophantine():  # noqa: C901
                         if skip_zero_x and point[x_sym] == 0:
                             continue
                         if point_type == "rational" and point_is_integral(point):
+                            continue
+                        if constrained and not plan.satisfies_constraints(
+                            point
+                        ):
                             continue
 
                         # Independent exact verification protects the
@@ -3205,7 +3543,10 @@ def api_diophantine():  # noqa: C901
         yield sse({"type": "done", "total_solutions": solutions_found,
                    "n_with_solutions": n_with_solutions})
 
-    return _sse_response(generate())
+    events = generate()
+    if coprime_pairs and point_type == "integer":
+        events = _filter_coprime_solution_stream(events, coprime_pairs)
+    return _sse_response(events)
 
 
 # ── Plot helpers ───────────────────────────────────────────────────────────────

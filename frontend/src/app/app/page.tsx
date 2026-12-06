@@ -259,6 +259,8 @@ interface HistoryItem {
   genRationalHeight?: string; genSolutionLimit?: string;
   genProjectionMode?: "adaptive" | "all";
   genPreferIntegerY?: boolean;
+  genIntN?: boolean; genIntX?: boolean; genIntY?: boolean;
+  genCoprimeNX?: boolean;
   deepEngine?: "off" | "native" | "auto" | "sage";
   descentDepth?: string;
   skipZeroN?: boolean; skipZeroX?: boolean;
@@ -296,6 +298,7 @@ const EXAMPLES = [
   { name:"Pythagorean triples", eq:"x**2 + y**2 = n**2", nm:"1", nx:"30", xm:"0", xx:"30", ym:"-100", yx:"100", desc:"All triples with legs ≤30.", mode:"gen" },
   { name:"Sum of two cubes", eq:"x**3 + y**3 = n", nm:"1", nx:"2000", xm:"-15", xx:"15", ym:"-100", yx:"100", desc:"Which n=sum of two integer cubes? Finds 1729.", mode:"gen" },
   { name:"y³−y=x⁴−2x−2", eq:"y**3 - y = x**4 - 2*x - 2", nm:"0", nx:"0", xm:"-100", xx:"100", ym:"-100", yx:"100", desc:"Degree 3 in y, degree 4 in x.", mode:"gen" },
+  { name:"ℤ n,x → ℚ y, gcd(n,x)=1", eq:"y**2 = 1 + (36*n**3 + 54*n**2 + 27*n - 58)/(x*(6*n + 3 + x)**2)", nm:"-1000", nx:"1000", xm:"-1000", xx:"1000", ym:"-100", yx:"100", desc:"Every coprime integer pair (n,x) in the box; y solved exactly over ℚ via a quadratic-residue sieve.", mode:"gen", pointType:"all", intN:true, intX:true, coprimeNX:true },
 ];
 
 const FONT_OPTIONS = [
@@ -419,6 +422,11 @@ export default function SolverPage() {
   const [genSolutionLimit, setGenSolutionLimit] = useState("2000");
   const [genProjectionMode, setGenProjectionMode] = useState<"adaptive"|"all">("all");
   const [genPreferIntegerY, setGenPreferIntegerY] = useState(true);
+  // Side conditions: integer-constrained coordinates and gcd(n, x) = 1.
+  const [genIntN, setGenIntN] = useState(false);
+  const [genIntX, setGenIntX] = useState(false);
+  const [genIntY, setGenIntY] = useState(false);
+  const [genCoprimeNX, setGenCoprimeNX] = useState(false);
   const [deepEngine, setDeepEngine] = useState<"off"|"native"|"auto"|"sage">("auto");
   const [descentDepth, setDescentDepth] = useState("6");
   const [proofCertificate, setProofCertificate] = useState(true);
@@ -560,6 +568,31 @@ export default function SolverPage() {
     const hideUntil = parseInt(localStorage.getItem(BMC_KEY) || "0", 10);
     setShowBmc(Date.now() > hideUntil);
     const p = new URLSearchParams(window.location.search);
+    // Deep link for the general solver, e.g.
+    // /app?eq=...&n_min=-1000&n_max=1000&x_min=-1000&x_max=1000
+    //      &point_type=all&integer_coords=n,x&coprime=n,x
+    if (p.get("eq")) {
+      setSolverMode("gen");
+      setGenEq(p.get("eq")!);
+      if (p.get("n_min")) setNMin(p.get("n_min")!);
+      if (p.get("n_max")) setNMax(p.get("n_max")!);
+      if (p.get("x_min")) setGenXMin(p.get("x_min")!);
+      if (p.get("x_max")) setGenXMax(p.get("x_max")!);
+      if (p.get("y_min")) setGenYMin(p.get("y_min")!);
+      if (p.get("y_max")) setGenYMax(p.get("y_max")!);
+      const linkedType = p.get("point_type");
+      if (linkedType === "integer" || linkedType === "rational" || linkedType === "all") {
+        setGenPointType(linkedType);
+        setPointFilter(linkedType);
+      }
+      if (p.get("rational_height")) setGenRationalHeight(p.get("rational_height")!);
+      if (p.get("solution_limit")) setGenSolutionLimit(p.get("solution_limit")!);
+      const linkedInts = (p.get("integer_coords") || "").split(",").map(v => v.trim());
+      setGenIntN(linkedInts.includes("n"));
+      setGenIntX(linkedInts.includes("x"));
+      setGenIntY(linkedInts.includes("y"));
+      setGenCoprimeNX((p.get("coprime") || "").replace(/\s/g, "") === "n,x");
+    }
     if (p.get("expr")) {
       setExpr(p.get("expr")!);
       if (p.get("n_min")) setNMin(p.get("n_min")!);
@@ -797,6 +830,13 @@ export default function SolverPage() {
     });
     if (skipZeroN) p.set("skip_zero_n", "1");
     if (skipZeroX) p.set("skip_zero_x", "1");
+    const integerCoords = [
+      genIntN ? "n" : "", genIntX ? "x" : "", genIntY ? "y" : "",
+    ].filter(Boolean);
+    if (genPointType !== "integer" && integerCoords.length) {
+      p.set("integer_coords", integerCoords.join(","));
+    }
+    if (genCoprimeNX) p.set("coprime", "n,x");
     return "/api/diophantine?" + p.toString();
   }
 
@@ -862,6 +902,7 @@ export default function SolverPage() {
       genEq: genEq.trim(), genXMin, genXMax, genYMin, genYMax,
       genPointType, genRationalHeight, genSolutionLimit,
       genProjectionMode, genPreferIntegerY,
+      genIntN, genIntX, genIntY, genCoprimeNX,
       deepEngine, descentDepth, proofCertificate, threeDescent,
       skipZeroN, skipZeroX, startedAt: Date.now(),
     };
@@ -984,7 +1025,8 @@ export default function SolverPage() {
       xStartExpr, xEndExpr, xStepExpr, skipZeroN, skipZeroX,
       genEq, genXMin, genXMax, genYMin, genYMax,
       genPointType, genRationalHeight, genSolutionLimit,
-      genProjectionMode, genPreferIntegerY, deepEngine, descentDepth,
+      genProjectionMode, genPreferIntegerY, genIntN, genIntX, genIntY,
+      genCoprimeNX, deepEngine, descentDepth,
       proofCertificate, threeDescent]);
 
   /* ── Save to history ──────────────────────────────────────────────────── */
@@ -1007,6 +1049,8 @@ export default function SolverPage() {
       genSolutionLimit: meta.genSolutionLimit,
       genProjectionMode: meta.genProjectionMode,
       genPreferIntegerY: meta.genPreferIntegerY,
+      genIntN: meta.genIntN, genIntX: meta.genIntX, genIntY: meta.genIntY,
+      genCoprimeNX: meta.genCoprimeNX,
       deepEngine: meta.deepEngine,
       descentDepth: meta.descentDepth,
       skipZeroN: meta.skipZeroN, skipZeroX: meta.skipZeroX,
@@ -1028,6 +1072,8 @@ export default function SolverPage() {
       setGenSolutionLimit(h.genSolutionLimit || "2000");
       setGenProjectionMode(h.genProjectionMode || "all");
       setGenPreferIntegerY(h.genPreferIntegerY ?? true);
+      setGenIntN(h.genIntN ?? false); setGenIntX(h.genIntX ?? false);
+      setGenIntY(h.genIntY ?? false); setGenCoprimeNX(h.genCoprimeNX ?? false);
     } else {
       setSolverMode("ec");
       if (h.equation.startsWith("y²")) setExpr(h.equation.replace("y² = ","").trim());
@@ -1076,6 +1122,15 @@ export default function SolverPage() {
       if ((ex as any).xx) setGenXMax(String((ex as any).xx));
       if ((ex as any).ym) setGenYMin(String((ex as any).ym));
       if ((ex as any).yx) setGenYMax(String((ex as any).yx));
+      const exPointType = (ex as any).pointType as "integer"|"rational"|"all"|undefined;
+      if (exPointType) {
+        setGenPointType(exPointType);
+        setPointFilter(exPointType === "all" ? "all" : exPointType);
+      }
+      setGenIntN(Boolean((ex as any).intN));
+      setGenIntX(Boolean((ex as any).intX));
+      setGenIntY(Boolean((ex as any).intY));
+      setGenCoprimeNX(Boolean((ex as any).coprimeNX));
     } else {
       setSolverMode("ec");
       if (ex.expr) setExpr(ex.expr);
@@ -2325,6 +2380,36 @@ ${tableRows}
                     </p>
                   </>
                 )}
+              </div>
+              <div className="param-section side-conditions">
+                <label className="param-label">Side conditions</label>
+                {genPointType !== "integer" && (
+                  <div className="checkbox-row">
+                    <label className="chk-label">
+                      <input type="checkbox" checked={genIntN} onChange={e => setGenIntN(e.target.checked)} />
+                      <span>n ∈ ℤ</span>
+                    </label>
+                    <label className="chk-label">
+                      <input type="checkbox" checked={genIntX} onChange={e => setGenIntX(e.target.checked)} />
+                      <span>x ∈ ℤ</span>
+                    </label>
+                    <label className="chk-label">
+                      <input type="checkbox" checked={genIntY} onChange={e => setGenIntY(e.target.checked)} />
+                      <span>y ∈ ℤ</span>
+                    </label>
+                  </div>
+                )}
+                <div className="checkbox-row">
+                  <label className="chk-label">
+                    <input type="checkbox" checked={genCoprimeNX} onChange={e => setGenCoprimeNX(e.target.checked)} />
+                    <span>gcd(n, x) = 1</span>
+                  </label>
+                </div>
+                <p className="hint">
+                  {genPointType === "integer"
+                    ? "Integer results are filtered so that gcd(n, x) = 1."
+                    : "Integer-constrained coordinates are scanned over every integer in their interval (H no longer caps them); the remaining coordinate is solved exactly over ℚ with no magnitude bound. When n and x are both integers and y appears quadratically, a vectorised quadratic-residue sieve checks millions of pairs per second, and every reported point is verified by exact substitution."}
+                </p>
               </div>
               <div className="param-section">
                 <div className="range-group">
