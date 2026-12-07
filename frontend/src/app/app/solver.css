@@ -137,6 +137,11 @@
   border: 1px solid var(--border);
   background: var(--surface);
 }
+.variable-domain-fields { display: grid; gap: 9px; }
+.variable-domain-field { min-width: 0; }
+.variable-domain-field .mode-select { width: 100%; }
+.exact-coprime-control { margin: 8px 0; font-size: .75rem; }
+.exact-coprime-control:has(input:disabled) { color: var(--text-dim); }
 .exact-domain-tabs {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

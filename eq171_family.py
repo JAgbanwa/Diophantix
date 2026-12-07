@@ -22,7 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import product
-from typing import Iterable
+from typing import Callable, Iterable
 
 from sympy import Symbol, expand
 
@@ -302,6 +302,7 @@ def search_eq171_family(
     skip_zero_m: bool,
     result_limit: int,
     coordinate_bit_limit: int = 16_384,
+    point_filter: Callable[[Eq171GeneratedPoint], bool] | None = None,
 ) -> Eq171Search:
     """Return catalog points and a bounded exact Mordell--Weil expansion."""
     if coefficient_bound < 0:
@@ -333,6 +334,8 @@ def search_eq171_family(
             skip_zero_n=skip_zero_n,
             skip_zero_m=skip_zero_m,
         ):
+            return False
+        if point_filter is not None and not point_filter(candidate):
             return False
         seen.add(key)
         accepted.append(candidate)

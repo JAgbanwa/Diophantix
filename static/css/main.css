@@ -328,6 +328,18 @@ code { font-family: var(--font-mono); font-size: .87em;
 .range-group { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
 .range-field  { display: flex; flex-direction: column; }
 
+.gen-domain-settings {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  margin: 14px 0;
+  padding: 12px;
+  min-width: 0;
+}
+.gen-domain-grid { display: grid; gap: 10px; }
+.gen-coprime-control { margin-top: 12px; }
+#gen-rational-settings { margin-top: 12px; }
+.gen-domain-settings [hidden], #n-denom-field[hidden] { display: none; }
+
 /* ── Tooltip ────────────────────────────────────────────────────────────── */
 .tooltip-wrap { position: relative; display: inline-block; }
 .tooltip-icon {
