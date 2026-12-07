@@ -45,6 +45,7 @@ from rational_search import (
     point_is_integral,
     value_matches_domain,
 )
+from bounded_search import bounded_search_events
 from elliptic_engine import (
     fraction_height_bits,
     map_external_elliptic_points,
@@ -586,11 +587,13 @@ def _normalize_mixed_math_input(raw: str) -> str:
     return normalized.strip()
 
 
-def parse_general_eq(raw: str):
+def parse_general_eq(raw: str, *, preserve_structure: bool = False):
     """
     Parse a full Diophantine equation such as 'y**3 - y = x**4 - 2*x - 2'
     (or just 'F(n,x,y)' interpreted as = 0).
-    Returns the expression F where the equation is F = 0.
+    Returns the expression F where the equation is F = 0. Bounded exact search
+    preserves the input structure so canceled and nested denominator poles can
+    still be excluded, and parses decimal literals as exact rationals.
     Allowed symbols: n, x, y.
     """
     if len(str(raw)) > _MAX_MATH_INPUT_LENGTH:
@@ -602,17 +605,27 @@ def parse_general_eq(raw: str):
         raise ValueError("Equation too long (max 5,000 characters).")
     if _FORBIDDEN.search(raw):
         raise ValueError("Equation contains a forbidden keyword.")
+    parse_options = {
+        "locals": {"n": n_sym, "x": x_sym, "y": y_sym},
+        "evaluate": not preserve_structure,
+        "rational": preserve_structure,
+    }
     if "=" in raw:
         left, right = raw.split("=", 1)
         try:
-            lhs = sympify(left,  locals={"n": n_sym, "x": x_sym, "y": y_sym}, evaluate=True)
-            rhs = sympify(right, locals={"n": n_sym, "x": x_sym, "y": y_sym}, evaluate=True)
-            expr = lhs - rhs
+            lhs = sympify(left, **parse_options)
+            rhs = sympify(right, **parse_options)
+            if preserve_structure:
+                from sympy import Add, Mul  # noqa: PLC0415
+
+                expr = Add(lhs, Mul(-1, rhs, evaluate=False), evaluate=False)
+            else:
+                expr = lhs - rhs
         except SympifyError as exc:
             raise ValueError(f"Cannot parse equation: {exc}") from exc
     else:
         try:
-            expr = sympify(raw, locals={"n": n_sym, "x": x_sym, "y": y_sym}, evaluate=True)
+            expr = sympify(raw, **parse_options)
         except SympifyError as exc:
             raise ValueError(f"Cannot parse expression: {exc}") from exc
     bad = expr.free_symbols - {n_sym, x_sym, y_sym}
@@ -1973,6 +1986,9 @@ def api_diophantine():  # noqa: C901
         skip_zero_n = request.args.get("skip_zero_n", "") == "1"
         skip_zero_x = request.args.get("skip_zero_x", "") == "1"
         point_type = request.args.get("point_type", "integer").strip().lower()
+        search_scope = request.args.get("search_scope", "discovery").strip().lower()
+        if search_scope not in {"bounded", "discovery"}:
+            raise ValueError("search_scope must be bounded or discovery.")
         explicit_domains = any(
             f"{variable}_domain" in request.args
             for variable in (n_sym, x_sym, y_sym)
@@ -2000,6 +2016,11 @@ def api_diophantine():  # noqa: C901
                 else "all"
             )
             n_denom = 1
+        elif search_scope == "bounded":
+            raise ValueError(
+                "Complete range search requires per-variable domains. "
+                "Set n_domain, x_domain, and y_domain to integer, rational, or all."
+            )
         coprime_nx = request.args.get("coprime_nx", "0") == "1"
         if coprime_nx and not (
             variable_domains is not None
@@ -2048,6 +2069,7 @@ def api_diophantine():  # noqa: C901
 
     def sse(obj: dict) -> str:
         if obj.get("type") in {"start", "done"}:
+            obj["search_scope"] = search_scope
             obj["variable_domains"] = (
                 {str(variable): domain for variable, domain in variable_domains.items()}
                 if variable_domains is not None else None
@@ -2082,9 +2104,29 @@ def api_diophantine():  # noqa: C901
 
         # ── Parse equation ───────────────────────────────────────────────────
         try:
-            expr = parse_general_eq(eq_str)
+            expr = parse_general_eq(eq_str, preserve_structure=search_scope == "bounded")
         except ValueError as exc:
             yield sse({"type": "error", "message": str(exc)})
+            return
+        if search_scope == "bounded":
+            for event in bounded_search_events(
+                expr,
+                (n_sym, x_sym, y_sym),
+                {
+                    n_sym: (n_min, n_max),
+                    x_sym: (x_min, x_max),
+                    y_sym: (y_min, y_max),
+                },
+                variable_domains,
+                height=rational_height,
+                solution_limit=solution_limit,
+                coprime_nx=coprime_nx,
+                skip_zero_n=skip_zero_n,
+                skip_zero_x=skip_zero_x,
+                timeout_seconds=_SOFT_TIMEOUT,
+                heartbeat_seconds=_KEEPALIVE_SEC,
+            ):
+                yield sse(event)
             return
         eq171_recognized = matches_eq171_family(
             expr,

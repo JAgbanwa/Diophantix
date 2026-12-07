@@ -207,6 +207,9 @@ const genDomainInputs = {
 };
 const genCoprimeNXChk = document.getElementById("gen-coprime-nx");
 const genRationalHeightIn = document.getElementById("gen-rational-height");
+const genSearchScopeIn = document.getElementById("gen-search-scope");
+const genSolutionLimitIn = document.getElementById("gen-solution-limit");
+const genSearchScopeResult = document.getElementById("general-search-scope");
 const thVerify       = document.getElementById("th-verify");
 const btnThemeToggle = document.getElementById("btn-theme-toggle");
 // Unknowns sub-tab elements — EC mode
@@ -470,12 +473,23 @@ btnConvertLatexGen.addEventListener("click", async () => {
 /* ═══════════════════════════════════════════════════════════════════════════
    N SUMMARY
    ═══════════════════════════════════════════════════════════════════════════ */
-function renderNSummary(nList, nTested) {
+function renderNSummary(nList, nTested, isGeneral = false) {
   const section = document.getElementById("n-summary-section");
   const wrap    = document.getElementById("n-summary-wrap");
   if (!section || !wrap) return;
+  const title = section.querySelector(".n-summary-title");
+  if (isGeneral) {
+    nList = [...new Set(allSolutions.map(solution => String(solution.n)))];
+    title.removeAttribute("data-i18n");
+    title.textContent = "Distinct n values represented in returned solutions";
+  } else {
+    title.setAttribute("data-i18n", "n-summary-title");
+    title.innerHTML = typeof t === "function" ? t("n-summary-title") : "Rational <em>n</em> with integral points";
+  }
   if (!nList || nList.length === 0) {
-    wrap.innerHTML = `<p class="dim">No rational <em>n</em> yielded integral points in the searched range.</p>`;
+    wrap.innerHTML = isGeneral
+      ? `<p class="dim">No n values are represented in returned solutions.</p>`
+      : `<p class="dim">No rational <em>n</em> yielded integral points in the searched range.</p>`;
   } else {
     const chips = nList
       .map(n => `<span class="n-chip">${escHtml(String(n))}</span>`)
@@ -483,7 +497,7 @@ function renderNSummary(nList, nTested) {
     wrap.innerHTML = `
       <div class="n-summary-header">
         <span class="n-summary-count">${nList.length}</span>
-        of ${nTested.toLocaleString()} n-values tested yielded integral points:
+        ${isGeneral ? "distinct n values represented in returned solutions:" : `of ${nTested.toLocaleString()} n-values tested yielded integral points:`}
       </div>
       <div class="n-chips-row">${chips}</div>`;
   }
@@ -513,6 +527,7 @@ function clearResults() {
   if (ns) ns.style.display = "none";
   const wb = document.getElementById("search-warning");
   if (wb) { wb.style.display = "none"; wb.textContent = ""; }
+  genSearchScopeResult.hidden = true;
   plotData = null;
   viewport = null;
   const ps = document.getElementById("plot-section");
@@ -706,9 +721,12 @@ function buildSearchURL() {
 function startSearch() {
   if (currentSolverMode === "gen" && !_generalAllInteger()
       && !genRationalHeightIn.reportValidity()) return;
+  if (currentSolverMode === "gen" && (genSearchScopeIn.value === "bounded" || !_generalAllInteger())
+      && !genSolutionLimitIn.reportValidity()) return;
   if (evtSource) { evtSource.close(); evtSource = null; }
 
   clearResults();
+  genSearchScopeResult.hidden = true;
   setStatus((typeof t === "function") ? t("status-starting") : "Starting search…", "status-running");
   progressArea.style.display = "block";
   btnSearch.disabled = true;
@@ -749,23 +767,44 @@ function startSearch() {
     genDomains:  isGen ? _generalDomains() : null,
     genCoprimeNX: isGen && genCoprimeNXChk.checked,
     genRationalHeight: isGen ? genRationalHeightIn.value : null,
+    genSearchScope: isGen ? genSearchScopeIn.value : null,
+    genSolutionLimit: isGen ? genSolutionLimitIn.value : null,
     // filled in from SSE "start" and "done" messages
     nCount:      0,
     totalEvals:  0,
     strategy:    "",
     exhaustive:  false,
+    fullBoxComplete: false,
   };
 
   const searchUrl = currentSolverMode === "gen" ? buildDiophURL() : buildSearchURL();
   evtSource = new EventSource(searchUrl);
+  const searchSource = evtSource;
+  let contractConfirmed = !isGen;
+  const rejectSearchContract = () => {
+    searchSource.close(); evtSource = null;
+    btnSearch.disabled = false;
+    btnStop.disabled = true;
+    setStatus("The solver service needs an update before it can honor the selected domains and search mode. Please retry after it is updated.", "status-error");
+  };
 
   // Track solutions received so the onerror handler can show a useful count
   let _ssFnd = 0;
 
   evtSource.onmessage = (ev) => {
+    if (evtSource !== searchSource) return;
     let msg;
     try { msg = JSON.parse(ev.data); }
     catch { return; }
+    if (isGen && msg.type === "start") {
+      contractConfirmed = Object.entries(searchMeta.genDomains).every(([variable, domain]) => msg.variable_domains?.[variable] === domain)
+        && msg.coprime_nx === Boolean(searchMeta.genCoprimeNX)
+        && (searchMeta.genSearchScope !== "bounded" || msg.search_scope === "bounded");
+      if (!contractConfirmed) { rejectSearchContract(); return; }
+    }
+    if (!contractConfirmed && (msg.type === "solutions" || msg.type === "done")) {
+      rejectSearchContract(); return;
+    }
 
     switch (msg.type) {
       case "heartbeat": return;  // keepalive ping — ignore silently
@@ -783,7 +822,15 @@ function startSearch() {
         searchMeta.strategy   = msg.strategy || "fixed";
         searchMeta.scope      = msg.scope || "";
         searchMeta.exact      = !!msg.exact;
-        if (msg.x_scale > 0) {
+        searchMeta.candidatePairs = msg.candidate_pairs_exact ?? msg.candidate_pairs ?? msg.total_evals;
+        searchMeta.rationalHeightVariables = msg.rational_height_variables || [];
+        if (isGen && msg.scope) {
+          genSearchScopeResult.textContent = "Exact search scope: " + msg.scope;
+          genSearchScopeResult.hidden = false;
+        }
+        if (isGen && searchMeta.candidatePairs != null) {
+          setStatus(`Searching ${searchMeta.candidatePairs.toLocaleString()} exact candidate assignments…`, "status-running");
+        } else if (msg.x_scale > 0) {
           setStatus(
             `Searching ${msg.n_count.toLocaleString()} n-values, auto-scaled x (k=${msg.x_scale})`
             + ` — ${msg.total_evals.toLocaleString()} evaluations…`,
@@ -814,14 +861,17 @@ function startSearch() {
         }
         break;
 
-      case "progress":
-        progressFill.style.width = msg.pct + "%";
-        progressStats.textContent =
-          `Progress: ${msg.pct}%  |  n = ${msg.n}  |  solutions found: ${msg.solutions}`;
+      case "progress": {
+        const checked = msg.candidate_pairs_checked_exact ?? msg.assignments_checked_exact ?? msg.candidate_pairs_checked ?? msg.assignments_checked;
+        progressFill.style.width = (isGen ? Math.min(msg.pct, 99.9) : msg.pct) + "%";
+        progressStats.textContent = isGen && checked != null
+          ? `Progress: ${Math.min(msg.pct, 99.9)}%  |  ${checked.toLocaleString()} exact assignments  |  solutions found: ${msg.solutions}`
+          : `Progress: ${isGen ? Math.min(msg.pct, 99.9) : msg.pct}%  |  n = ${msg.n}  |  solutions found: ${msg.solutions}`;
         { const _prev = parseInt(solCount.textContent) || 0;
           const _suf  = msg.solutions !== 1 ? "solutions" : "solution";
           if (msg.solutions !== _prev) _animateCount(solCount, _prev, msg.solutions, _suf); }
         break;
+      }
 
       case "solutions":
         if (!msg.data || !msg.data.length) break;
@@ -1009,16 +1059,46 @@ function startSearch() {
         break;
       }
 
-      case "done":
+      case "done": {
         evtSource.close(); evtSource = null;
         searchMeta.finishedAt = Date.now();
-        searchMeta.exhaustive = msg.complete !== false && !msg.timed_out;
+        searchMeta.exhaustive = isGen ? msg.complete === true : msg.complete !== false && !msg.timed_out;
+        searchMeta.fullBoxComplete = searchMeta.exhaustive && searchMeta.genSearchScope === "bounded" && msg.full_box_complete === true;
+        searchMeta.stopReason = msg.stop_reason || (msg.timed_out ? "time_limit" : "");
+        searchMeta.assignmentsChecked = msg.candidate_pairs_checked_exact ?? msg.assignments_checked_exact ?? msg.candidate_pairs_checked ?? msg.assignments_checked;
+        searchMeta.candidatePairs = msg.candidate_pairs_exact ?? msg.candidate_pairs ?? searchMeta.candidatePairs;
+        searchMeta.rationalHeightVariables = msg.rational_height_variables || searchMeta.rationalHeightVariables;
         searchMeta.scope = msg.scope || searchMeta.scope;
         btnSearch.disabled = false;
         btnStop.disabled   = true;
-        progressFill.style.width = "100%";
-        renderNSummary(msg.n_with_solutions || [], nTotalCount);
-        if (msg.timed_out || msg.complete === false) {
+        if (searchMeta.exhaustive) progressFill.style.width = "100%";
+        renderNSummary(msg.n_with_solutions || [], nTotalCount, isGen);
+        if (isGen) {
+          const label = _generalCompletionLabel(searchMeta);
+          const count = allSolutions.length;
+          const suffix = count === 1 ? "solution" : "solutions";
+          setStatus(`${label} — ${count} ${suffix} found.`, searchMeta.exhaustive ? "status-done" : "status-warn");
+          progressStats.textContent = `${label} — ${count} ${suffix}.`;
+          genSearchScopeResult.textContent = `${label}. ${searchMeta.scope || "Coverage has not been confirmed."}`;
+          genSearchScopeResult.hidden = false;
+          if (!searchMeta.exhaustive) {
+            const reason = msg.stop_reason === "search_error"
+              ? "The solver stopped because of an error. The results are partial."
+              : msg.stop_reason === "solution_limit"
+              ? "The result cap was reached. Raise the cap and rerun to cover more of this search scope."
+              : msg.stop_reason === "time_limit" || msg.timed_out
+                ? "The server time limit was reached. Narrow the intervals to complete a smaller search."
+                : "The service did not confirm that the stated search scope was completed.";
+            const warning = document.getElementById("search-warning");
+            warning.textContent = msg.stop_reason === "search_error" && warning.textContent
+              ? `${reason} ${warning.textContent}` : reason;
+            warning.style.display = "block";
+          }
+          if (searchMeta.exhaustive && count === 0) {
+            emptyState.style.display = "block";
+            tableWrap.style.display = "none";
+          }
+        } else if (msg.timed_out || msg.complete === false) {
           // Server hit the 245 s soft timeout — partial results are shown
           const _cnt = allSolutions.length;
           const _sp  = (typeof t === "function") ? (_cnt !== 1 ? t("sol-plural") : t("sol-singular")) : (_cnt !== 1 ? "solutions" : "solution");
@@ -1051,7 +1131,7 @@ function startSearch() {
           // 🎉 Confetti burst for found solutions
           burstConfetti();
         }
-        if (!msg.timed_out && msg.complete !== false) {
+        if (!isGen && searchMeta.exhaustive) {
           const _ts = msg.total_solutions;
           const _tsp = (typeof t === "function") ? (_ts !== 1 ? t("sol-plural") : t("sol-singular")) : (_ts !== 1 ? "solutions" : "solution");
           progressStats.textContent = `Complete — ${_ts} total ${_tsp}.`;
@@ -1059,6 +1139,7 @@ function startSearch() {
         saveSearchToHistory();
         setTimeout(loadPlot, 80);
         break;
+      }
 
       case "error":
         evtSource.close(); evtSource = null;
@@ -1098,8 +1179,17 @@ function stopSearch() {
   if (evtSource) { evtSource.close(); evtSource = null; }
   btnSearch.disabled = false;
   btnStop.disabled   = true;
-  setStatus((typeof t === "function") ? t("status-stopped") : "Search stopped by user.", "status-idle");
-  progressFill.style.width = "0%";
+  if (searchMeta.mode === "gen" && searchMeta.startedAt) {
+    searchMeta.exhaustive = false;
+    searchMeta.fullBoxComplete = false;
+    searchMeta.stopReason = "user_stop";
+    setStatus("Partial results — search stopped by user.", "status-warn");
+    genSearchScopeResult.textContent = `Partial results. ${searchMeta.scope || "The search scope was not completed."}`;
+    genSearchScopeResult.hidden = false;
+  } else {
+    setStatus((typeof t === "function") ? t("status-stopped") : "Search stopped by user.", "status-idle");
+    progressFill.style.width = "0%";
+  }
 }
 
 btnSearch.addEventListener("click", startSearch);
@@ -1166,7 +1256,7 @@ function switchECVarMode(mode) {
 function switchGenVarMode(mode) {
   genVarMode = mode;
   const is3var = mode === "3var";
-  if (genYRangeSection) genYRangeSection.style.display = is3var ? "" : "none";
+  if (genYRangeSection) genYRangeSection.style.display = is3var || genSearchScopeIn.value === "bounded" ? "" : "none";
   if (genTab2Var) genTab2Var.classList.toggle("active", !is3var);
   if (genTab3Var) genTab3Var.classList.toggle("active", is3var);
   if (genEqLabelVars) genEqLabelVars.innerHTML =
@@ -1219,8 +1309,14 @@ function buildDiophURL() {
     y_domain: domains.y,
     point_type: _generalAllInteger() ? "integer" : "all",
     rational_height: genRationalHeightIn.value,
+    solution_limit: genSolutionLimitIn.value,
+    search_scope: genSearchScopeIn.value,
     prefer_integer_y: domains.y === "rational" ? "0" : "1",
   });
+  if (genSearchScopeIn.value === "bounded") {
+    p.set("projection_mode", "adaptive");
+    p.set("deep_engine", "off");
+  }
   if (skipZeroNChk.checked) p.set("skip_zero_n", "1");
   if (skipZeroXChk.checked) p.set("skip_zero_x", "1");
   if (genCoprimeNXChk.checked && !genCoprimeNXChk.disabled) p.set("coprime_nx", "1");
@@ -1235,24 +1331,38 @@ function _generalAllInteger() {
   return Object.values(_generalDomains()).every(domain => domain === "integer");
 }
 
-function _syncGeneralDomains() {
-  const domains = _generalDomains();
-  genCoprimeNXChk.disabled = domains.n !== "integer" || domains.x !== "integer";
-  if (genCoprimeNXChk.disabled) genCoprimeNXChk.checked = false;
-  document.getElementById("gen-rational-settings").hidden = _generalAllInteger();
-  document.getElementById("gen-integer-engine-help").hidden = !_generalAllInteger();
+function _generalCompletionLabel(meta) {
+  if (meta.exhaustive !== true) return "Partial results";
+  return meta.fullBoxComplete === true ? "Range search complete" : "Finite search scope complete";
 }
 
-function _restoreGeneralDomains(domains, coprime, height) {
+function _syncGeneralDomains() {
+  const domains = _generalDomains();
+  const allInteger = _generalAllInteger();
+  const bounded = genSearchScopeIn.value === "bounded";
+  genCoprimeNXChk.disabled = domains.n !== "integer" || domains.x !== "integer";
+  if (genCoprimeNXChk.disabled) genCoprimeNXChk.checked = false;
+  document.getElementById("gen-rational-settings").hidden = allInteger;
+  document.getElementById("gen-result-cap-section").hidden = !bounded && allInteger;
+  document.getElementById("gen-bounded-help").hidden = !bounded;
+  document.getElementById("gen-discovery-help").hidden = bounded || allInteger;
+  document.getElementById("gen-integer-engine-help").hidden = bounded || !allInteger;
+  if (genYRangeSection) genYRangeSection.style.display = bounded || genVarMode === "3var" ? "" : "none";
+}
+
+function _restoreGeneralDomains(domains, coprime, height, scope = "bounded", limit = "2000") {
   for (const [name, input] of Object.entries(genDomainInputs)) {
     input.value = ["integer", "rational", "all"].includes(domains?.[name])
       ? domains[name] : "integer";
   }
   genCoprimeNXChk.checked = !!coprime;
   genRationalHeightIn.value = height || "12";
+  genSearchScopeIn.value = scope === "discovery" ? "discovery" : "bounded";
+  genSolutionLimitIn.value = limit || "2000";
   _syncGeneralDomains();
 }
 
+genSearchScopeIn.addEventListener("change", _syncGeneralDomains);
 Object.values(genDomainInputs).forEach(input => input.addEventListener("change", () => {
   _syncGeneralDomains();
   currentPointFilter = "all";
@@ -1771,7 +1881,7 @@ function buildExportMeta() {
 function buildBoundsLines(forLatex) {
   const m   = searchMeta;
   const isG = m.mode === "gen";
-  const exactGeneral = isG && (m.exact
+  const exactGeneral = isG && (m.genSearchScope === "bounded" || m.exact
     || Object.values(m.genDomains || {}).some(domain => domain !== "integer"));
   const lines = [];
 
@@ -1792,6 +1902,9 @@ function buildBoundsLines(forLatex) {
     const labels = { integer: "integers only", rational: "rational non-integers", all: "all rational numbers" };
     const domains = Object.entries(m.genDomains).map(([name, domain]) => `${name}: ${labels[domain] || domain}`).join("; ");
     lines.push(forLatex ? `\\textbf{Variable domains:} ${domains}` : `Variable domains: ${domains}`);
+    const modeLabel = m.genSearchScope === "bounded" ? "Complete range search" : "Discovery search";
+    lines.push(forLatex ? `\\textbf{Search mode:} ${modeLabel}` : `Search mode: ${modeLabel}`);
+    if (m.genSolutionLimit) lines.push(`Result cap: ${m.genSolutionLimit}`);
     if (exactGeneral) {
       lines.push(forLatex
         ? `\\textbf{Fractional scan height:} $H = ${m.genRationalHeight || "12"}$; integer scans use their full intervals.`
@@ -1812,7 +1925,7 @@ function buildBoundsLines(forLatex) {
       ? `\\textbf{${T("bp-param-n","Parameter n:")}} $${m.nMin} \\leq n \\leq ${m.nMax}$${nDesc ? ` ${nDesc}` : ""}`
       : `${T("bp-param-n","Parameter n:")} ${m.nMin} \u2264 n \u2264 ${m.nMax}${nDesc}`);
   }
-  if (m.nCount) {
+  if (!isG && m.nCount) {
     lines.push(forLatex
       ? `\\textbf{${T("bp-curves-searched","Curves searched:")}} ${m.nCount.toLocaleString()}`
       : `${T("bp-curves-searched","Curves searched:")} ${m.nCount.toLocaleString()}`);
@@ -1864,20 +1977,29 @@ function buildBoundsLines(forLatex) {
   const xAbsMax = isG ? (m.xMax ? Math.max(Math.abs(+m.xMax), Math.abs(+m.xMin)) : "?")
                       : (m.xMode === "fixed" ? Math.max(Math.abs(+m.xMax), Math.abs(+m.xMin)) : "\u221e (adaptive)");
   if (exactGeneral) {
-    const scopeNote = "One coordinate is solved exactly with no magnitude bound; all returned coordinates obey their selected domains.";
+    const scopeNote = m.genSearchScope === "bounded"
+      ? "All returned coordinates obey their inclusive value intervals and selected domains. Solved roots have no height cap."
+      : "One coordinate is solved exactly with no magnitude bound; all returned coordinates obey their selected domains.";
     lines.push(forLatex ? `\\textbf{Exact search:} ${scopeNote}` : `Exact search: ${scopeNote}`);
     if (!forLatex && m.scope) lines.push(`Search scope: ${m.scope}`);
-    const completion = m.exhaustive
-      ? "The stated finite search scope was completed; this is not a global completeness proof."
-      : "Partial search: the stated finite scope was not completed.";
-    lines.push(completion);
+    lines.push(`Coverage: ${_generalCompletionLabel(m)}${m.stopReason ? ` (${m.stopReason.replace(/_/g, " ")})` : ""}.`);
+    if (m.rationalHeightVariables?.length) {
+      lines.push(`Coordinates restricted by rational height: ${m.rationalHeightVariables.join(", ")}. This scope does not include every rational point in the box.`);
+    }
+    if (m.assignmentsChecked != null) {
+      lines.push(`Candidate assignments checked: ${m.assignmentsChecked}${m.candidatePairs != null ? ` / ${m.candidatePairs}` : ""}.`);
+    }
   } else if (m.xMode === "fixed" || isG) {
     lines.push(forLatex
       ? `\\textbf{${T("bp-height-bound","Naive height bound: |x| \u2264")}} $${xAbsMax}$${isG && m.yMax !== null ? `, $|y| \\leq ${Math.max(Math.abs(+m.yMax), Math.abs(+m.yMin))}$` : ""}`
       : `${T("bp-height-bound","Naive height bound: |x| \u2264")} ${xAbsMax}${isG && m.yMax !== null ? `, |y| \u2264 ${Math.max(Math.abs(+m.yMax), Math.abs(+m.yMin))}` : ""}`);
-    lines.push(forLatex
-      ? `\\textbf{${T("bp-exhaustive","Search is exhaustive within the stated bounds")}}`
-      : T("bp-exhaustive","Search is exhaustive within the stated bounds"));
+    if (isG) {
+      lines.push(`Coverage: ${_generalCompletionLabel(m)}.`);
+    } else {
+      lines.push(forLatex
+        ? `\\textbf{${T("bp-exhaustive","Search is exhaustive within the stated bounds")}}`
+        : T("bp-exhaustive","Search is exhaustive within the stated bounds"));
+    }
   } else {
     lines.push(forLatex
       ? `\\textbf{${T("bp-exhaustive-x","Search is exhaustive within the stated x-range for each n")}}`
@@ -1924,7 +2046,7 @@ function buildBoundsLines(forLatex) {
     : `${T("bp-strategy","Search strategy:")} ${strategyLabel}`);
 
   // Total evals
-  if (m.totalEvals) {
+  if (!isG && m.totalEvals) {
     lines.push(forLatex
       ? `\\textbf{${T("bp-total-evals","Total evaluations:")}} ${m.totalEvals.toLocaleString()}`
       : `${T("bp-total-evals","Total evaluations:")} ${m.totalEvals.toLocaleString()}`);
@@ -1950,11 +2072,11 @@ btnExport.addEventListener("click", () => {
   const { isGen, eqStr } = buildExportMeta();
   const rawEq = isGen ? eqStr : eqStr.replace(/^y[²2]\s*=\s*/i, "");
   const header = isGen
-    ? "n,x,y,equation,n_domain,x_domain,y_domain,coprime_nx,rational_height\n"
+    ? "n,x,y,equation,n_domain,x_domain,y_domain,coprime_nx,rational_height,search_scope,n_min,n_max,x_min,x_max,y_min,y_max,solution_limit,search_complete,full_box_complete,stop_reason,rational_height_variables,assignments_checked,candidate_pairs\n"
     : "n,x,y,curve_expr\n";
   const domains = searchMeta.genDomains || { n: "integer", x: "integer", y: "integer" };
   const domainColumns = isGen
-    ? `,${domains.n},${domains.x},${domains.y},${!!searchMeta.genCoprimeNX},${searchMeta.genRationalHeight || "12"}`
+    ? "," + [domains.n, domains.x, domains.y, !!searchMeta.genCoprimeNX, searchMeta.genRationalHeight || "12", searchMeta.genSearchScope || "discovery", searchMeta.nMin, searchMeta.nMax, searchMeta.xMin, searchMeta.xMax, searchMeta.yMin, searchMeta.yMax, searchMeta.genSolutionLimit, searchMeta.exhaustive === true, searchMeta.fullBoxComplete === true, searchMeta.stopReason || "", (searchMeta.rationalHeightVariables || []).join(";"), searchMeta.assignmentsChecked, searchMeta.candidatePairs].map(value => `"${String(value ?? "").replace(/"/g, '""')}"`).join(",")
     : "";
   const rows = allSolutions
     .map(({ n, x, y }) => `${n},${x},${y},"${rawEq.replace(/"/g, '""')}"${domainColumns}`)
@@ -2543,6 +2665,7 @@ function renderHistoryPanel() {
       </div>
       <div class="history-entry-expr">${escHtml(p.equation || "—")}</div>
       <div class="history-entry-detail">${escHtml(nRange)} &nbsp;·&nbsp; ${escHtml(modeStr)} &nbsp;·&nbsp; ${secs}s</div>
+      ${p.mode === "gen" && p.genSearchScope ? `<div class="history-entry-detail">${p.genSearchScope === "bounded" ? "Complete range search" : "Discovery search"} · ${_generalCompletionLabel(p)}</div>` : ""}
       <div class="history-entry-actions">
         <button class="history-restore-btn" type="button">${_ht("history-restore", "↩ Restore")}</button>
         <button class="history-delete-btn"  type="button">${_ht("history-delete",  "Delete")}</button>
@@ -2577,7 +2700,7 @@ function restoreFromHistory(entry) {
     if (genXMaxIn) genXMaxIn.value = p.xMax  || "50";
     if (genYMinIn) genYMinIn.value = p.yMin  || "-1000";
     if (genYMaxIn) genYMaxIn.value = p.yMax  || "1000";
-    _restoreGeneralDomains(p.genDomains, p.genCoprimeNX, p.genRationalHeight);
+    _restoreGeneralDomains(p.genDomains, p.genCoprimeNX, p.genRationalHeight, p.genSearchScope || "discovery", p.genSolutionLimit);
     renderGenPreview(genEqIn.value);
   } else {
     tabEC && tabEC.click();
@@ -2640,6 +2763,13 @@ function restoreFromHistory(entry) {
   } else {
     emptyState.style.display = "block";
     setStatus(_ht("status-no-results", "Search complete — no integer points found."), "status-done");
+  }
+  if (p.mode === "gen") {
+    const label = _generalCompletionLabel(searchMeta);
+    setStatus(`${label} — restored ${entry.results?.length || 0} / ${entry.solutionCount} solutions from history.`, searchMeta.exhaustive === true ? "status-done" : "status-warn");
+    emptyState.style.display = searchMeta.exhaustive === true && !entry.results?.length ? "block" : "none";
+    genSearchScopeResult.textContent = `${label}. ${searchMeta.scope || "This older history entry has no saved scope description."}`;
+    genSearchScopeResult.hidden = false;
   }
   document.querySelector(".main-grid").scrollIntoView({ behavior: "smooth" });
 }
@@ -2709,6 +2839,8 @@ function _collectSearchParams() {
       y_domain: genDomainInputs.y.value,
       coprime_nx: genCoprimeNXChk.checked ? "1" : "0",
       rational_height: genRationalHeightIn.value,
+      search_scope: genSearchScopeIn.value,
+      solution_limit: genSolutionLimitIn.value,
     };
   }
   return {
@@ -2736,7 +2868,7 @@ function _applySearchParams(p) {
     if (genYMax && p.yx) genYMax.value = p.yx;
     _restoreGeneralDomains(
       { n: p.n_domain, x: p.x_domain, y: p.y_domain },
-      p.coprime_nx === "1", p.rational_height,
+      p.coprime_nx === "1", p.rational_height, p.search_scope, p.solution_limit,
     );
     switchGenVarMode(/\by\b/.test(genEq?.value || "") ? "3var" : "2var");
     renderGenPreview(genEq?.value || "");

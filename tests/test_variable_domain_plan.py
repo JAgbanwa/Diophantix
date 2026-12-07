@@ -2,15 +2,17 @@
 
 import unittest
 from fractions import Fraction
-from itertools import islice
+from itertools import islice, product
 
 from sympy import symbols
 
 from rational_search import (
     ExactRationalSearchError,
     build_exact_rational_plan,
+    domain_product_count,
     domain_value_count,
     domain_values,
+    iter_domain_product,
     value_matches_domain,
 )
 
@@ -100,6 +102,36 @@ class VariableDomainPlanTests(unittest.TestCase):
                 variable_domains={x: "rational", y: "all"},
             )
 
+    def test_bounded_caller_can_complete_an_empty_fractional_scan_grid(self):
+        arguments = (
+            y - n - x,
+            (n, x, y),
+            {n: (-10**80, 10**80), x: (-1, 1), y: (-1, 1)},
+            1,
+        )
+        domains = {n: "integer", x: "rational", y: "rational"}
+        with self.assertRaisesRegex(ExactRationalSearchError, "no admissible value"):
+            build_exact_rational_plan(*arguments, variable_domains=domains)
+        plan = build_exact_rational_plan(
+            *arguments, variable_domains=domains, allow_empty_scan=True,
+        )
+        self.assertEqual(plan.candidate_count, 0)
+        self.assertEqual(list(plan.assignments()), [])
+
+    def test_allowed_empty_scan_keeps_an_explicit_projection(self):
+        plan = build_exact_rational_plan(
+            y - x,
+            (n, x, y),
+            {n: (0, 0), x: (0, 0), y: (-1, 1)},
+            2,
+            preferred_solve_variable=y,
+            variable_domains={x: "rational", y: "all"},
+            allow_empty_scan=True,
+        )
+        self.assertEqual(plan.solve_variable, y)
+        self.assertEqual(plan.candidate_count, 0)
+        self.assertEqual(list(plan.assignments()), [])
+
     def test_large_integer_intervals_yield_without_materializing_the_grid(self):
         upper = 10**80
         plan = build_exact_rational_plan(
@@ -119,6 +151,71 @@ class VariableDomainPlanTests(unittest.TestCase):
                 {n: Fraction(1), x: Fraction(0)},
             ],
         )
+
+    def test_huge_symmetric_intervals_expand_both_integer_coordinates(self):
+        bound = 10**13
+        plan = build_exact_rational_plan(
+            2 * y - n - x,
+            (n, x, y),
+            {n: (-bound, bound), x: (-bound, bound), y: (-bound, bound)},
+            1,
+            variable_domains={n: "integer", x: "integer", y: "rational"},
+        )
+        self.assertEqual(plan.solve_variable, y)
+        self.assertEqual(plan.candidate_count, (2 * bound + 1)**2)
+        first = list(islice(plan.assignments(), 9))
+        self.assertEqual(
+            {(point[n], point[x]) for point in first},
+            set(product(map(Fraction, (-1, 0, 1)), repeat=2)),
+        )
+
+    def test_known_coprime_solution_is_reached_in_large_box_prefix(self):
+        expression = y**2 - 1 - (
+            36 * n**3 + 54 * n**2 + 27 * n - 58
+        ) / (x * (6 * n + 3 + x)**2)
+        bound = 10**13
+        plan = build_exact_rational_plan(
+            expression,
+            (n, x, y),
+            {variable: (-bound, bound) for variable in (n, x, y)},
+            1,
+            variable_domains={n: "integer", x: "integer", y: "rational"},
+        )
+        assignment = next(
+            (
+                point for point in islice(plan.assignments(), 83_000)
+                if point[n] == 13 and point[x] == -144
+            ),
+            None,
+        )
+        self.assertIsNotNone(assignment)
+        roots, infinite = plan.roots_for(assignment)
+        self.assertFalse(infinite)
+        self.assertEqual(roots, [Fraction(-695, 756), Fraction(695, 756)])
+        self.assertTrue(all(plan.verifies({**assignment, y: root}) for root in roots))
+
+    def test_adaptive_mixed_plan_solves_sole_fractional_variable_even_at_high_degree(self):
+        plan = build_exact_rational_plan(
+            8 * x**3 - n,
+            (n, x, y),
+            {n: (1, 1), x: (-1, 1), y: (0, 0)},
+            1,
+            variable_domains={n: "integer", x: "rational", y: "integer"},
+        )
+        self.assertEqual(plan.solve_variable, x)
+        self.assertEqual(plan.roots_for({n: Fraction(1)}), ([Fraction(1, 2)], False))
+
+    def test_requested_projection_overrides_mixed_adaptive_preference(self):
+        plan = build_exact_rational_plan(
+            8 * x**3 - n,
+            (n, x, y),
+            {n: (0, 2), x: (-1, 1), y: (0, 0)},
+            2,
+            preferred_solve_variable=n,
+            variable_domains={n: "integer", x: "rational", y: "integer"},
+        )
+        self.assertEqual(plan.solve_variable, n)
+        self.assertEqual(plan.roots_for({x: Fraction(1, 2)}), ([Fraction(1)], False))
 
     def test_absent_domain_map_preserves_legacy_height_bounded_candidates(self):
         bounds = {n: (0, 20), x: (0, 0), y: (-1, 1)}
@@ -144,6 +241,60 @@ class VariableDomainPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ExactRationalSearchError, "Variable domains"):
             domain_values(0, 0, 2, "real")
         self.assertEqual(domain_value_count(domain_values(-2, 4, 1, "integer")), 7)
+
+
+class FairDomainProductTests(unittest.TestCase):
+    def test_finite_grids_are_complete_without_duplicates(self):
+        grids = (
+            (),
+            (range(-5, -2),),
+            (range(3, 6),),
+            (range(-3, 2), range(4, 6)),
+            (range(-1, 4), range(-4, 1)),
+            (range(-2, 2), range(1, 4), (Fraction(1, 2), Fraction(-2, 3))),
+        )
+        for values in grids:
+            with self.subTest(values=values):
+                points = list(iter_domain_product(values))
+                expected = set(product(*values))
+                self.assertEqual(set(points), expected)
+                self.assertEqual(len(points), len(expected))
+                self.assertEqual(len(points), domain_product_count(values))
+
+    def test_integer_coordinates_start_nearest_zero_even_for_one_sided_intervals(self):
+        for bounds, expected in (
+            ((-5, -2), [-2, -3, -4, -5]),
+            ((2, 5), [2, 3, 4, 5]),
+            ((-3, 1), [0, -1, 1, -2, -3]),
+            ((-1, 3), [0, -1, 1, 2, 3]),
+        ):
+            with self.subTest(bounds=bounds):
+                values = domain_values(*bounds, 1, "integer")
+                self.assertEqual(
+                    [point[0] for point in iter_domain_product((values,))],
+                    list(map(Fraction, expected)),
+                )
+
+    def test_three_large_axes_expand_jointly_without_machine_integer_limits(self):
+        bound = 10**80
+        values = (range(-bound, bound + 1),) * 3
+        self.assertEqual(domain_product_count(values), (2 * bound + 1)**3)
+        first = list(islice(iter_domain_product(values), 27))
+        self.assertEqual(set(first), set(product(map(Fraction, (-1, 0, 1)), repeat=3)))
+
+    def test_fraction_height_order_and_integer_magnitudes_both_advance(self):
+        fractions = domain_values(-1, 1, 3, "rational")
+        values = (range(-10**13, 10**13 + 1), fractions)
+        first = list(islice(iter_domain_product(values), 4))
+        self.assertEqual(
+            set(first),
+            set(product((Fraction(0), Fraction(-1)), fractions[:2])),
+        )
+
+    def test_empty_axis_finishes_immediately_even_with_huge_other_axes(self):
+        values = (range(-10**80, 10**80), ())
+        self.assertEqual(domain_product_count(values), 0)
+        self.assertEqual(list(iter_domain_product(values)), [])
 
 
 if __name__ == "__main__":

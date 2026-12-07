@@ -304,6 +304,12 @@
   letter-spacing: .08em;
   white-space: nowrap;
 }
+.exact-scope-banner.partial-scope { border-left-color: var(--amber); }
+.exact-scope-banner.partial-scope strong { color: var(--amber); }
+@media (max-width: 600px) {
+  .exact-scope-banner { grid-template-columns: 1fr; gap: 4px; }
+  .exact-scope-banner strong { white-space: normal; }
+}
 .curve-classification-banner,
 .solver-certificate-panel {
   display: flex;
