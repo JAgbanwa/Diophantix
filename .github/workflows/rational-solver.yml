@@ -13,6 +13,8 @@ on:
       - "tests/**"
       - "requirements.txt"
       - "frontend/src/app/app/**"
+      - "static/js/main.js"
+      - "templates/index.html"
       - ".github/workflows/rational-solver.yml"
   push:
     branches: [main]
@@ -27,6 +29,8 @@ on:
       - "tests/**"
       - "requirements.txt"
       - "frontend/src/app/app/**"
+      - "static/js/main.js"
+      - "templates/index.html"
       - ".github/workflows/rational-solver.yml"
   workflow_dispatch:
 
@@ -66,6 +70,9 @@ jobs:
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci
+
+      - name: Validate legacy solver script
+        run: node --check static/js/main.js
 
       - name: Build solver interface
         working-directory: frontend

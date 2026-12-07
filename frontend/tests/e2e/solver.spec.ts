@@ -93,3 +93,114 @@ test("EXACT MAP opens the verified forward and inverse formulas", async ({
   await page.getByRole("button", { name: "Close exact map" }).click();
   await expect(panel).toBeHidden();
 });
+
+test("General search sends per-variable domains and preserves them in history and exports", async ({ page }) => {
+  const searches: URLSearchParams[] = [];
+  await page.route("**/api/**", async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/diophantine") {
+      searches.push(url.searchParams);
+      const events = [
+        { type: "start", n_count: 1, scope: "n and x are integers; y is a rational non-integer; gcd(n,x)=1." },
+        { type: "solutions", data: [{ n: "13", x: "-144", y: "695/756", exact: true }] },
+        { type: "done", complete: true, total_solutions: 1 },
+      ];
+      await route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body: events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""),
+      });
+      return;
+    }
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: false }) });
+  });
+
+  await page.goto("/app");
+  await page.getByRole("button", { name: "General Diophantine" }).click();
+  const equation = "y^2 = 1 + (36*n^3 + 54*n^2 + 27*n - 58)/(x*(6*n+3+x)^2)";
+  await page.locator("#gen-eq").fill(equation);
+  const nDomain = page.getByLabel("n domain", { exact: true });
+  const xDomain = page.getByLabel("x domain", { exact: true });
+  const yDomain = page.getByLabel("y domain", { exact: true });
+  const coprime = page.getByRole("checkbox", { name: "Require gcd(n, x) = 1" });
+
+  // Domain choices are present before any solver request starts.
+  await expect(nDomain).toBeVisible();
+  await expect(xDomain).toBeVisible();
+  await expect(yDomain).toBeVisible();
+  expect(searches).toHaveLength(0);
+  await expect(coprime).toBeDisabled();
+  await nDomain.selectOption("integer");
+  await xDomain.selectOption("integer");
+  await yDomain.selectOption("rational");
+  await coprime.check();
+  await expect(page.getByRole("checkbox", { name: "Search integral y values first" })).toBeDisabled();
+  await page.getByRole("button", { name: /Run Search/ }).click();
+  await expect.poll(() => searches.length).toBe(1);
+  const query = searches[0];
+  expect(query.get("n_domain")).toBe("integer");
+  expect(query.get("x_domain")).toBe("integer");
+  expect(query.get("y_domain")).toBe("rational");
+  expect(query.get("coprime_nx")).toBe("1");
+  expect(query.get("prefer_integer_y")).toBe("0");
+  expect(query.get("n_denom")).toBe("1");
+  await expect(page.getByRole("cell", { name: "695/756", exact: true })).toBeVisible();
+
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("ecs-search-history") || "[]")[0]?.genCoprimeNX)).toBe(true);
+  const savedDomains = await page.evaluate(() => JSON.parse(localStorage.getItem("ecs-search-history") || "[]")[0].genDomains);
+  expect(savedDomains).toEqual({ n: "integer", x: "integer", y: "rational" });
+
+  // Editing future search settings must not change the exported result's settings.
+  await nDomain.selectOption("rational");
+  await expect(coprime).toBeDisabled();
+  await expect(coprime).not.toBeChecked();
+  const downloadPromise = page.waitForEvent("download");
+  await page.getByRole("button", { name: /Export CSV/ }).click();
+  const download = await downloadPromise;
+  const stream = await download.createReadStream();
+  let csv = "";
+  if (!stream) throw new Error("CSV download was not readable");
+  for await (const chunk of stream) csv += chunk.toString();
+  expect(csv).toContain("#,n,x,y,n_domain,x_domain,y_domain,coprime_nx");
+  expect(csv).toContain("1,13,-144,695/756,integer,integer,rational,true");
+
+  await page.locator("button.btn-history").click();
+  await page.getByRole("dialog", { name: "Search History" }).getByText(equation, { exact: true }).click();
+  await expect(nDomain).toHaveValue("integer");
+  await expect(xDomain).toHaveValue("integer");
+  await expect(yDomain).toHaveValue("rational");
+  await expect(coprime).toBeChecked();
+});
+
+test("General domains restore from a shared URL and select the integer engine", async ({ page }) => {
+  let query: URLSearchParams | undefined;
+  await page.route("**/api/**", async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/diophantine") {
+      query = url.searchParams;
+      await route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body: 'data: {"type":"done","complete":true,"total_solutions":0}\n\n',
+      });
+      return;
+    }
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: false }) });
+  });
+  const params = new URLSearchParams({ eq: "y^2=n+x", n_domain: "integer", x_domain: "integer", y_domain: "integer", coprime_nx: "1" });
+  await page.goto(`/app?${params}`);
+  await expect(page.getByLabel("n domain", { exact: true })).toHaveValue("integer");
+  await expect(page.getByLabel("x domain", { exact: true })).toHaveValue("integer");
+  await expect(page.getByLabel("y domain", { exact: true })).toHaveValue("integer");
+  await expect(page.getByRole("checkbox", { name: "Require gcd(n, x) = 1" })).toBeChecked();
+  await expect(page.getByLabel("Rational height H", { exact: true })).toBeHidden();
+  expect(query).toBeUndefined();
+  await page.getByRole("button", { name: /Run Search/ }).click();
+  await expect.poll(() => query?.get("point_type")).toBe("integer");
+  expect(query?.get("coprime_nx")).toBe("1");
+  const proofButton = page.getByRole("button", { name: /Attempt rigorous proof of infeasibility/ });
+  await expect(proofButton).toBeVisible();
+  await page.getByLabel("y domain", { exact: true }).selectOption("rational");
+  await expect(proofButton).toBeHidden();
+  await expect(page.getByText("Congruence proofs are available when all variables are restricted to integers.")).toBeVisible();
+});

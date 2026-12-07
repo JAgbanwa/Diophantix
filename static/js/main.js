@@ -200,6 +200,13 @@ const genXMinIn      = document.getElementById("gen-x-min");
 const genXMaxIn      = document.getElementById("gen-x-max");
 const genYMinIn      = document.getElementById("gen-y-min");
 const genYMaxIn      = document.getElementById("gen-y-max");
+const genDomainInputs = {
+  n: document.getElementById("gen-n-domain"),
+  x: document.getElementById("gen-x-domain"),
+  y: document.getElementById("gen-y-domain"),
+};
+const genCoprimeNXChk = document.getElementById("gen-coprime-nx");
+const genRationalHeightIn = document.getElementById("gen-rational-height");
 const thVerify       = document.getElementById("th-verify");
 const btnThemeToggle = document.getElementById("btn-theme-toggle");
 // Unknowns sub-tab elements — EC mode
@@ -599,7 +606,8 @@ function _isIntegerVal(s) {
 /** True if the solution passes the current point-type filter. */
 function _passesPointFilter(sol) {
   if (currentPointFilter === "all") return true;
-  const isInt = _isIntegerVal(sol.x) && _isIntegerVal(sol.y);
+  const isInt = _isIntegerVal(sol.x) && _isIntegerVal(sol.y)
+    && (currentSolverMode !== "gen" || _isIntegerVal(sol.n));
   return currentPointFilter === "integer" ? isInt : !isInt;
 }
 
@@ -696,6 +704,8 @@ function buildSearchURL() {
 }
 
 function startSearch() {
+  if (currentSolverMode === "gen" && !_generalAllInteger()
+      && !genRationalHeightIn.reportValidity()) return;
   if (evtSource) { evtSource.close(); evtSource = null; }
 
   clearResults();
@@ -717,7 +727,7 @@ function startSearch() {
     // n range
     nMin:        isEC2var ? ecNSingleIn.value : nMinIn.value,
     nMax:        isEC2var ? ecNSingleIn.value : nMaxIn.value,
-    nDenom:      isEC2var ? "1"               : nDenomIn.value,
+    nDenom:      isGen || isEC2var ? "1"      : nDenomIn.value,
     // x range
     xMode:       isGen ? "fixed" : xModeSelect.value,
     xMin:        isGen ? genXMinIn.value : xMinIn.value,
@@ -736,11 +746,14 @@ function startSearch() {
     // constraints
     skipZeroN:   skipZeroNChk.checked,
     skipZeroX:   skipZeroXChk.checked,
+    genDomains:  isGen ? _generalDomains() : null,
+    genCoprimeNX: isGen && genCoprimeNXChk.checked,
+    genRationalHeight: isGen ? genRationalHeightIn.value : null,
     // filled in from SSE "start" and "done" messages
     nCount:      0,
     totalEvals:  0,
     strategy:    "",
-    exhaustive:  true,
+    exhaustive:  false,
   };
 
   const searchUrl = currentSolverMode === "gen" ? buildDiophURL() : buildSearchURL();
@@ -768,6 +781,8 @@ function startSearch() {
         searchMeta.nCount     = msg.n_count;
         searchMeta.totalEvals = msg.total_evals || 0;
         searchMeta.strategy   = msg.strategy || "fixed";
+        searchMeta.scope      = msg.scope || "";
+        searchMeta.exact      = !!msg.exact;
         if (msg.x_scale > 0) {
           setStatus(
             `Searching ${msg.n_count.toLocaleString()} n-values, auto-scaled x (k=${msg.x_scale})`
@@ -997,24 +1012,28 @@ function startSearch() {
       case "done":
         evtSource.close(); evtSource = null;
         searchMeta.finishedAt = Date.now();
+        searchMeta.exhaustive = msg.complete !== false && !msg.timed_out;
+        searchMeta.scope = msg.scope || searchMeta.scope;
         btnSearch.disabled = false;
         btnStop.disabled   = true;
         progressFill.style.width = "100%";
         renderNSummary(msg.n_with_solutions || [], nTotalCount);
-        if (msg.timed_out) {
+        if (msg.timed_out || msg.complete === false) {
           // Server hit the 245 s soft timeout — partial results are shown
           const _cnt = allSolutions.length;
           const _sp  = (typeof t === "function") ? (_cnt !== 1 ? t("sol-plural") : t("sol-singular")) : (_cnt !== 1 ? "solutions" : "solution");
           const _atN = msg.timed_out_at_n != null ? ` (stopped at n = ${msg.timed_out_at_n})` : "";
           setStatus(
-            `⏱ Time limit reached — ${_cnt} ${_sp} found (partial)${_atN}. Narrow the range for a complete search.`,
+            `Search stopped (${msg.stop_reason === "solution_limit" ? "result cap" : "time limit"}) — ${_cnt} ${_sp} found (partial)${_atN}.`,
             "status-warn",
           );
-          progressStats.textContent = `Partial — ${_cnt} ${_sp} found before time limit.`;
+          progressStats.textContent = `Partial — ${_cnt} ${_sp} found.`;
         } else if (allSolutions.length === 0) {
           emptyState.style.display  = "block";
           tableWrap.style.display  = "none";
-          setStatus((typeof t === "function") ? t("status-no-results") : "Search complete — no integer points found.", "status-done");
+          setStatus(currentSolverMode === "gen"
+            ? "Search complete — no solutions found in the selected domains and search scope."
+            : ((typeof t === "function") ? t("status-no-results") : "Search complete — no integer points found."), "status-done");
           if (xRangeHintMsg) {
             if (msg.x_range_hint) {
               xRangeHintMsg.textContent = msg.x_range_hint;
@@ -1032,7 +1051,7 @@ function startSearch() {
           // 🎉 Confetti burst for found solutions
           burstConfetti();
         }
-        if (!msg.timed_out) {
+        if (!msg.timed_out && msg.complete !== false) {
           const _ts = msg.total_solutions;
           const _tsp = (typeof t === "function") ? (_ts !== 1 ? t("sol-plural") : t("sol-singular")) : (_ts !== 1 ? "solutions" : "solution");
           progressStats.textContent = `Complete — ${_ts} total ${_tsp}.`;
@@ -1109,6 +1128,8 @@ function switchSolverMode(mode) {
   ecExprSection.style.display = isEC ? "" : "none";
   ecXSection.style.display    = isEC ? "" : "none";
   genInputs.style.display     = isEC ? "none" : "";
+  document.getElementById("n-denom-field").hidden = !isEC;
+  nDenomIn.disabled = !isEC;
   if (ecVarTabsEl) ecVarTabsEl.style.display = isEC ? "" : "none";
   tabEC.classList.toggle("active", isEC);
   tabGen.classList.toggle("active", !isEC);
@@ -1183,6 +1204,7 @@ genEqIn.addEventListener("input", () => {
    GENERAL DIOPHANTINE URL BUILDER
    ═════════════════════════════════════════════════════════════════════════════ */
 function buildDiophURL() {
+  const domains = _generalDomains();
   const p = new URLSearchParams({
     eq:      genEqIn.value.trim(),
     x_min:   genXMinIn.value,
@@ -1191,12 +1213,53 @@ function buildDiophURL() {
     y_max:   genYMaxIn.value,
     n_min:   nMinIn.value,
     n_max:   nMaxIn.value,
-    n_denom: nDenomIn.value,
+    n_denom: "1",
+    n_domain: domains.n,
+    x_domain: domains.x,
+    y_domain: domains.y,
+    point_type: _generalAllInteger() ? "integer" : "all",
+    rational_height: genRationalHeightIn.value,
+    prefer_integer_y: domains.y === "rational" ? "0" : "1",
   });
   if (skipZeroNChk.checked) p.set("skip_zero_n", "1");
   if (skipZeroXChk.checked) p.set("skip_zero_x", "1");
+  if (genCoprimeNXChk.checked && !genCoprimeNXChk.disabled) p.set("coprime_nx", "1");
   return "/api/diophantine?" + p.toString();
 }
+
+function _generalDomains() {
+  return Object.fromEntries(Object.entries(genDomainInputs).map(([name, input]) => [name, input.value]));
+}
+
+function _generalAllInteger() {
+  return Object.values(_generalDomains()).every(domain => domain === "integer");
+}
+
+function _syncGeneralDomains() {
+  const domains = _generalDomains();
+  genCoprimeNXChk.disabled = domains.n !== "integer" || domains.x !== "integer";
+  if (genCoprimeNXChk.disabled) genCoprimeNXChk.checked = false;
+  document.getElementById("gen-rational-settings").hidden = _generalAllInteger();
+  document.getElementById("gen-integer-engine-help").hidden = !_generalAllInteger();
+}
+
+function _restoreGeneralDomains(domains, coprime, height) {
+  for (const [name, input] of Object.entries(genDomainInputs)) {
+    input.value = ["integer", "rational", "all"].includes(domains?.[name])
+      ? domains[name] : "integer";
+  }
+  genCoprimeNXChk.checked = !!coprime;
+  genRationalHeightIn.value = height || "12";
+  _syncGeneralDomains();
+}
+
+Object.values(genDomainInputs).forEach(input => input.addEventListener("change", () => {
+  _syncGeneralDomains();
+  currentPointFilter = "all";
+  _syncFilterUI("all");
+  if (allSolutions.length) _rebuildTable();
+}));
+_syncGeneralDomains();
 
 /* ═══════════════════════════════════════════════════════════════════════════
    CURVE VISUALIZATION
@@ -1678,6 +1741,11 @@ document.addEventListener("click", e => {
   if (newFilter === currentPointFilter) return;  // no-op
   currentPointFilter = newFilter;
   _syncFilterUI(currentPointFilter);
+  if (currentSolverMode === "gen") {
+    _rebuildTable();
+    if (plotData) renderPlot();
+    return;
+  }
   // If a search has been run, re-run it with the new point_type so the
   // backend searches for the right kind of solutions.
   if (searchMeta && searchMeta.startedAt) {
@@ -1693,8 +1761,9 @@ document.addEventListener("click", e => {
 window.addEventListener("resize", () => { if (plotData) renderPlot(); });
 
 function buildExportMeta() {
-  const isGen = currentSolverMode === "gen";
-  const eqStr = isGen ? genEqIn.value.trim() : `y\u00b2 = ${exprInput.value.trim()}`;
+  const isGen = (searchMeta.mode || currentSolverMode) === "gen";
+  const eqStr = searchMeta.equation
+    || (isGen ? genEqIn.value.trim() : `y\u00b2 = ${exprInput.value.trim()}`);
   return { isGen, eqStr };
 }
 
@@ -1702,6 +1771,8 @@ function buildExportMeta() {
 function buildBoundsLines(forLatex) {
   const m   = searchMeta;
   const isG = m.mode === "gen";
+  const exactGeneral = isG && (m.exact
+    || Object.values(m.genDomains || {}).some(domain => domain !== "integer"));
   const lines = [];
 
   // Helper: translated string with English fallback
@@ -1715,6 +1786,17 @@ function buildBoundsLines(forLatex) {
     lines.push(`\\textbf{${T("bp-equation","Equation:")}} $${eqTex}$`);
   } else {
     lines.push(`${T("bp-equation","Equation:")} ${m.equation}`);
+  }
+
+  if (isG && m.genDomains) {
+    const labels = { integer: "integers only", rational: "rational non-integers", all: "all rational numbers" };
+    const domains = Object.entries(m.genDomains).map(([name, domain]) => `${name}: ${labels[domain] || domain}`).join("; ");
+    lines.push(forLatex ? `\\textbf{Variable domains:} ${domains}` : `Variable domains: ${domains}`);
+    if (exactGeneral) {
+      lines.push(forLatex
+        ? `\\textbf{Fractional scan height:} $H = ${m.genRationalHeight || "12"}$; integer scans use their full intervals.`
+        : `Fractional scan height: H = ${m.genRationalHeight || "12"}; integer scans use their full intervals.`);
+    }
   }
 
   // n range
@@ -1781,7 +1863,15 @@ function buildBoundsLines(forLatex) {
   // Height bound note
   const xAbsMax = isG ? (m.xMax ? Math.max(Math.abs(+m.xMax), Math.abs(+m.xMin)) : "?")
                       : (m.xMode === "fixed" ? Math.max(Math.abs(+m.xMax), Math.abs(+m.xMin)) : "\u221e (adaptive)");
-  if (m.xMode === "fixed" || isG) {
+  if (exactGeneral) {
+    const scopeNote = "One coordinate is solved exactly with no magnitude bound; all returned coordinates obey their selected domains.";
+    lines.push(forLatex ? `\\textbf{Exact search:} ${scopeNote}` : `Exact search: ${scopeNote}`);
+    if (!forLatex && m.scope) lines.push(`Search scope: ${m.scope}`);
+    const completion = m.exhaustive
+      ? "The stated finite search scope was completed; this is not a global completeness proof."
+      : "Partial search: the stated finite scope was not completed.";
+    lines.push(completion);
+  } else if (m.xMode === "fixed" || isG) {
     lines.push(forLatex
       ? `\\textbf{${T("bp-height-bound","Naive height bound: |x| \u2264")}} $${xAbsMax}$${isG && m.yMax !== null ? `, $|y| \\leq ${Math.max(Math.abs(+m.yMax), Math.abs(+m.yMin))}$` : ""}`
       : `${T("bp-height-bound","Naive height bound: |x| \u2264")} ${xAbsMax}${isG && m.yMax !== null ? `, |y| \u2264 ${Math.max(Math.abs(+m.yMax), Math.abs(+m.yMin))}` : ""}`);
@@ -1798,6 +1888,7 @@ function buildBoundsLines(forLatex) {
   const constraints = [];
   if (m.skipZeroN) constraints.push("n \u2260 0");
   if (m.skipZeroX) constraints.push("x \u2260 0");
+  if (isG && m.genCoprimeNX) constraints.push("gcd(n, x) = 1");
   if (constraints.length) {
     lines.push(forLatex
       ? `\\textbf{${T("bp-constraints","Constraints:")}} $${constraints.join(",\\; ")}$`
@@ -1857,10 +1948,16 @@ function buildBoundsLines(forLatex) {
 btnExport.addEventListener("click", () => {
   if (!allSolutions.length) return;
   const { isGen, eqStr } = buildExportMeta();
-  const rawEq = isGen ? genEqIn.value.trim() : exprInput.value.trim();
-  const header = isGen ? "n,x,y,equation\n" : "n,x,y,curve_expr\n";
+  const rawEq = isGen ? eqStr : eqStr.replace(/^y[²2]\s*=\s*/i, "");
+  const header = isGen
+    ? "n,x,y,equation,n_domain,x_domain,y_domain,coprime_nx,rational_height\n"
+    : "n,x,y,curve_expr\n";
+  const domains = searchMeta.genDomains || { n: "integer", x: "integer", y: "integer" };
+  const domainColumns = isGen
+    ? `,${domains.n},${domains.x},${domains.y},${!!searchMeta.genCoprimeNX},${searchMeta.genRationalHeight || "12"}`
+    : "";
   const rows = allSolutions
-    .map(({ n, x, y }) => `${n},${x},${y},"${rawEq.replace(/"/g, '""')}"`)
+    .map(({ n, x, y }) => `${n},${x},${y},"${rawEq.replace(/"/g, '""')}"${domainColumns}`)
     .join("\n");
   const blob = new Blob([header + rows], { type: "text/csv" });
   const a = document.createElement("a");
@@ -1874,7 +1971,7 @@ btnExport.addEventListener("click", () => {
 /* ── PDF (browser print-to-PDF) ── */
 btnExportPdf.addEventListener("click", () => {
   if (!allSolutions.length) return;
-  const { eqStr } = buildExportMeta();
+  const { isGen, eqStr } = buildExportMeta();
   const date  = new Date().toLocaleString();
   const count = allSolutions.length;
   const boundsLines = buildBoundsLines(false);
@@ -1887,7 +1984,7 @@ btnExportPdf.addEventListener("click", () => {
     const tableWrapEl = document.getElementById("table-wrap");
     tableWrapEl.parentNode.insertBefore(hdr, tableWrapEl);
   }
-  const _intPts  = (typeof t === "function") ? t("export-int-points")    : "Integer Points";
+  const _intPts  = isGen ? "Exact solutions" : ((typeof t === "function") ? t("export-int-points") : "Integer Points");
   const _gen     = (typeof t === "function") ? t("export-generated")     : "Generated";
   const _solFnd  = (typeof t === "function") ? t("export-solutions-found") : "solution(s) found";
   const _srchPrm = (typeof t === "function") ? t("export-search-params") : "Search parameters";
@@ -1917,14 +2014,13 @@ btnExportPdf.addEventListener("click", () => {
 /* ── LaTeX (.tex file download) ── */
 btnExportLatex.addEventListener("click", () => {
   if (!allSolutions.length) return;
-  const { eqStr } = buildExportMeta();
+  const { isGen, eqStr } = buildExportMeta();
   const date  = new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC";
   const count = allSolutions.length;
   const boundsLines = buildBoundsLines(true);
-  const isGen = currentSolverMode === "gen";
 
   // Equation in TeX
-  const rawEq = isGen ? genEqIn.value.trim() : exprInput.value.trim();
+  const rawEq = isGen ? eqStr : eqStr.replace(/^y[²2]\s*=\s*/i, "");
   const eqTex = rawEq
     .replace(/\*\*/g, "^").replace(/\*/g, " \\cdot ")
     .replace(/y\u00b2/g, "y^2");
@@ -1941,14 +2037,16 @@ btnExportLatex.addEventListener("click", () => {
   const _secCV  = (typeof t === "function") ? t("latex-sec-curve")      || "Curve Visualization" : "Curve Visualization";
   const _secNt  = (typeof t === "function") ? t("latex-sec-notes")      || "Notes"     : "Notes";
 
-  const tex = `% Elliptic Curve Solver — Integer Points Report
+  const pointLabel = isGen ? "exact solution" : "integer point";
+  const reportTitle = isGen ? "Exact Solutions of a Diophantine Equation" : "Integer Points on Diophantine Equation";
+  const tex = `% Elliptic Curve Solver — ${reportTitle}
 % Generated: ${date}
 \\documentclass[12pt,a4paper]{article}
 \\usepackage{amsmath,amssymb,booktabs,geometry,hyperref,pgfplots}
 \\pgfplotsset{compat=1.18}
 \\geometry{margin=25mm}
 \\hypersetup{colorlinks=true,urlcolor=blue}
-\\title{Integer Points on Diophantine Equation}
+\\title{${reportTitle}}
 \\date{${date}}
 \\author{Elliptic Curve Solver}
 \\begin{document}
@@ -1966,8 +2064,8 @@ ${boundsLines.map(l => `  \\item ${l}`).join("\n")}
 
 \\section*{${_secRes}}
 ${count === 0
-  ? "\\textit{No integer solutions found within the stated bounds.}"
-  : `${count.toLocaleString()} integer point${count !== 1 ? "s" : ""} found:
+  ? "\\textit{No solutions found within the stated search scope.}"
+  : `${count.toLocaleString()} ${pointLabel}${count !== 1 ? "s" : ""} found:
 
 \\begin{center}
 \\begin{tabular}{rrr}
@@ -1987,8 +2085,8 @@ ${searchMeta.pgfplots
 \\section*{${_secNt}}
 \\begin{itemize}
   \\item All solutions listed have been verified by exact arithmetic.
-  \\item The search is exhaustive within the bounds stated above;
-        solutions outside these bounds may exist.
+  \\item ${searchMeta.exhaustive ? "The stated finite search scope was completed." : "The stated finite search scope was not completed."}
+        Solutions outside this scope may exist.
   \\item Tool: \\href{https://github.com/JAgbanwa/elliptic-curve-solver-app-or-website}{Elliptic Curve Solver} — powered by NumPy, SymPy, Flask.
 \\end{itemize}
 
@@ -2277,7 +2375,7 @@ EXAMPLES.forEach((ex, idx) => {
     <div class="example-math" id="ex-math-${idx}"></div>
     <p class="example-card-desc">${escHtml(ex.desc)}</p>
     <div class="example-card-tags">${tagHtml}</div>
-    <button class="example-card-action" type="button">↗ Load &amp; Run</button>`;
+    <button class="example-card-action" type="button">${isGenMode ? "↗ Load example" : "↗ Load &amp; Run"}</button>`;
   exampleGrid.appendChild(card);
 
   function loadExample() {
@@ -2297,7 +2395,7 @@ EXAMPLES.forEach((ex, idx) => {
       skipZeroXChk.checked = !!ex.skipZeroX;
       renderGenPreview(ex.eq || "");
       document.querySelector(".main-grid").scrollIntoView({ behavior: "smooth" });
-      startSearch();
+      setStatus("Example loaded. Choose the variable domains and click Run Search.", "status-idle");
       return;
     }
     // ── y² = f(n,x) mode ─────────────────────────────────────────────────
@@ -2473,11 +2571,14 @@ function restoreFromHistory(entry) {
 
   if (p.mode === "gen") {
     tabGen && tabGen.click();
-    if (genEqIn)   genEqIn.value   = (p.equation || "").replace(/^y[²2]\s*=\s*/i, "").trim();
+    switchGenVarMode(p.genVarMode || "3var");
+    if (genEqIn)   genEqIn.value   = (p.equation || "").trim();
     if (genXMinIn) genXMinIn.value = p.xMin  || "-50";
     if (genXMaxIn) genXMaxIn.value = p.xMax  || "50";
     if (genYMinIn) genYMinIn.value = p.yMin  || "-1000";
     if (genYMaxIn) genYMaxIn.value = p.yMax  || "1000";
+    _restoreGeneralDomains(p.genDomains, p.genCoprimeNX, p.genRationalHeight);
+    renderGenPreview(genEqIn.value);
   } else {
     tabEC && tabEC.click();
     const rawExpr = (p.equation || "").replace(/^y[²2]\s*=\s*/i, "").trim();
@@ -2505,7 +2606,10 @@ function restoreFromHistory(entry) {
   }
 
   // n range
-  if (p.ecVarMode === "2var") {
+  if (p.mode === "gen") {
+    nMinIn.value = p.nMin ?? "0";
+    nMaxIn.value = p.nMax ?? "0";
+  } else if (p.ecVarMode === "2var") {
     ecTab2Var && ecTab2Var.click();
     if (ecNSingleIn) ecNSingleIn.value = p.nMin;
   } else {
@@ -2520,6 +2624,7 @@ function restoreFromHistory(entry) {
 
   // Restore saved results directly without re-running the search
   clearResults();
+  searchMeta = { ...p, nDenom: p.mode === "gen" ? "1" : p.nDenom };
   if (entry.results && entry.results.length > 0) {
     tableWrap.style.display  = "block";
     emptyState.style.display = "none";
@@ -2586,7 +2691,7 @@ function closeHistoryDrawer() {
 
 /** Collect current search params into a plain object */
 function _collectSearchParams() {
-  const mode = document.querySelector(".mode-tab.active")?.dataset.mode || "ec";
+  const mode = currentSolverMode;
   if (mode === "gen") {
     const genEq    = document.getElementById("gen-eq-input");
     const genXMin  = document.getElementById("gen-x-min");
@@ -2596,9 +2701,14 @@ function _collectSearchParams() {
     return {
       mode: "gen",
       eq:   genEq?.value   || "",
-      nm:   nMinIn.value, nx: nMaxIn.value, nd: nDenomIn.value,
+      nm:   nMinIn.value, nx: nMaxIn.value, nd: "1",
       xm:   genXMin?.value || "", xx: genXMax?.value || "",
       ym:   genYMin?.value || "", yx: genYMax?.value || "",
+      n_domain: genDomainInputs.n.value,
+      x_domain: genDomainInputs.x.value,
+      y_domain: genDomainInputs.y.value,
+      coprime_nx: genCoprimeNXChk.checked ? "1" : "0",
+      rational_height: genRationalHeightIn.value,
     };
   }
   return {
@@ -2624,6 +2734,12 @@ function _applySearchParams(p) {
     if (genXMax && p.xx) genXMax.value = p.xx;
     if (genYMin && p.ym) genYMin.value = p.ym;
     if (genYMax && p.yx) genYMax.value = p.yx;
+    _restoreGeneralDomains(
+      { n: p.n_domain, x: p.x_domain, y: p.y_domain },
+      p.coprime_nx === "1", p.rational_height,
+    );
+    switchGenVarMode(/\by\b/.test(genEq?.value || "") ? "3var" : "2var");
+    renderGenPreview(genEq?.value || "");
   } else {
     switchSolverMode("ec");
     if (p.expr) exprInput.value = p.expr;
@@ -2632,7 +2748,7 @@ function _applySearchParams(p) {
   }
   if (p.nm !== undefined) nMinIn.value   = p.nm;
   if (p.nx !== undefined) nMaxIn.value   = p.nx;
-  if (p.nd !== undefined) nDenomIn.value = p.nd;
+  if (p.mode !== "gen" && p.nd !== undefined) nDenomIn.value = p.nd;
 }
 
 /** Push current params to URL bar (no page reload) */

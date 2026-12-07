@@ -117,11 +117,50 @@ npm run replay-certificate -- path/to/prooflab-certificate.json
 
 ## Exact rational search
 
-The general three-variable solver now has two complementary engines:
+### Choose each variable's domain before searching
 
-- **ℤ fast** keeps the vectorised integer search and exact arbitrary-precision verification.
-- **ℚ exact** enumerates two coordinates as every reduced fraction `p/q` in the configured intervals with projective height `max(|p|, q) ≤ H`, then chooses the lowest-degree third coordinate and finds all of its rational roots exactly.
-- **3-way deep** repeats that exact projection with `x`, `n`, and `y` as the unbounded solved coordinate. Thus any one coordinate can be arbitrarily large while the other two remain inside the displayed height scope; integral `y` scan values can be prioritized.
+Both General Diophantine interfaces expose an independent domain for `n`, `x`,
+and `y` before **Run Search**:
+
+| Choice | Allowed values |
+| --- | --- |
+| Integers (ℤ) | Reduced denominator equals 1, including zero and negative integers. |
+| Rational non-integers (ℚ ∖ ℤ) | Exact reduced fractions with denominator greater than 1; integers and zero are excluded. |
+| Rationals including integers (ℚ) | Both integers and non-integer rational numbers. |
+
+For example, enter the following equation with explicit denominator parentheses:
+
+```text
+y^2 = 1 + (36*n^3 + 54*n^2 + 27*n - 58)/(x*(6*n+3+x)^2)
+```
+
+Choose integers for `n` and `x`, rational non-integers for `y`, and enable
+**Require gcd(n, x) = 1**. The coprimality control is available when both `n`
+and `x` are integers. An adaptive search with `n` fixed to 13, `x` fixed to
+-144, and H = 12 returns `y = -695/756` and `y = 695/756`. Both signs satisfy
+the original equation exactly. The denominator poles `x = 0` and
+`6*n + 3 + x = 0` are excluded.
+
+The API accepts `n_domain`, `x_domain`, and `y_domain`, each with the value
+`integer`, `rational` (strictly non-integer), or `all`, plus optional
+`coprime_nx=1`. Supplying any coordinate domain opts into this contract:
+omitted coordinate domains default to `all`, and the old tuple-wide
+`point_type` and `n_denom` no longer override the coordinate choices. Requests
+with no coordinate-domain parameters retain the legacy behavior. Invalid
+domains or incompatible coprimality choices return a structured error.
+
+History, shared links, and exported reports retain the selections. Loading a
+General example or shared link lets the user review the settings before
+running it. A variable absent from the equation is represented by one
+admissible value, subject to the same domain and coprimality conditions.
+
+### Search engines and finite scope
+
+The general three-variable solver uses complementary engines:
+
+- **Integer search** retains the vectorised engine when all three domains are integers.
+- **Exact mixed/rational search** scans two coordinates in their selected domains, chooses a third coordinate, and finds its rational roots exactly. A scanned integer coordinate covers every integer in its configured interval, independently of H. A scanned rational coordinate uses reduced fractions `p/q` in its interval with projective height `max(|p|, q) ≤ H`; non-integer selections exclude denominator 1. Roots must satisfy the solved coordinate's domain too.
+- **3-way deep** repeats the exact projection with each feasible active coordinate as the unbounded solved coordinate. Thus any one coordinate can be arbitrarily large while the other two remain in the displayed scan scope. A projection with an empty scan domain is skipped; other feasible projections still run. Integral `y` values can be prioritized when the selected domain permits them.
 - **Birational normalizer** detects exact surfaces of the form `y² = (λt+z)² + R(z)/t`, where `z` is affine in `n`, `t` is affine in `n,x`, and `R` is cubic. It searches the smaller coordinates and maps them back to original rational values of unrestricted height.
 - **Automatic curve classifier** distinguishes genus-zero, genus-one, rational-function, and higher-genus hyperelliptic models, records symbolic singularity conditions, and reports whether an exact deep model is available.
 - **Polynomial cubic fibers** use the exact scaling `X=a·x, Y=a·y` to transform `y²=a·x³+b·x²+c·x+d` into monic Weierstrass form.
@@ -134,7 +173,7 @@ The general three-variable solver now has two complementary engines:
 
 The solved coordinate has no magnitude bound. For example, a linear equation can return an 80-digit rational coordinate even when its displayed interval is small; Python integers, `Fraction`, and SymPy's exact rational polynomial routines are used throughout. Linear and quadratic roots have dedicated exact paths, while higher-degree polynomials use exact rational-root factorization. Rational-polynomial equations are combined over a common denominator, solved through the exact numerator, and checked against the original denominator so poles never become false solutions. Every candidate is independently substituted back into the original equation before it is streamed.
 
-A completed projection run is exhaustive inside the displayed height box for the two enumerated coordinates and for every rational root of the solved coordinate. The eqref{1.71} catalog replay is exhaustive only for the embedded published rows inside the displayed `n/x` intervals. Birational, Mordell–Weil, Sage-generated, and eqref{1.71} lattice results extend the height box but remain candidate generation. Rank equality is displayed only when an attributed external descent reports matching lower and upper bounds. Certificate replay independently checks payload integrity, discriminants, nonsingularity, and point membership, but does not re-prove SageMath or Magma's descent computation. Timeouts and result caps are reported as incomplete. This is a meaningful finite guarantee—not a claim that arbitrary Diophantine equations are decidable.
+A completed projection run covers the displayed integer intervals and rational height bounds for the enumerated coordinates and every admissible rational root of the solved coordinate. Identically-zero fibers and absent variables are represented by admissible witnesses rather than enumerating every free value. All candidate sources, including birational and elliptic expansions, apply the selected coordinate domains and optional coprimality before emitting results. The eqref{1.71} catalog replay is exhaustive only for the embedded published rows inside the displayed `n/x` intervals. Birational, Mordell–Weil, Sage-generated, and eqref{1.71} lattice results extend the scan scope but remain candidate generation. Rank equality is displayed only when an attributed external descent reports matching lower and upper bounds. Certificate replay independently checks payload integrity, discriminants, nonsingularity, and point membership, but does not re-prove SageMath or Magma's descent computation. Timeouts and result caps are reported as incomplete; completion of a finite search is not a global non-existence proof.
 
 The `EXACT MAP` classification badge is interactive. It opens the verified forward and inverse substitutions, Weierstrass model, torsion section, discriminant and validity condition when those fields are available, together with the map's scope and provenance.
 

@@ -39,8 +39,11 @@ from rational_search import (
     ExactRationalSearchError,
     build_birational_square_plan,
     build_exact_rational_plan,
+    domain_value_count,
+    domain_values,
     format_fraction,
     point_is_integral,
+    value_matches_domain,
 )
 from elliptic_engine import (
     fraction_height_bits,
@@ -1970,6 +1973,40 @@ def api_diophantine():  # noqa: C901
         skip_zero_n = request.args.get("skip_zero_n", "") == "1"
         skip_zero_x = request.args.get("skip_zero_x", "") == "1"
         point_type = request.args.get("point_type", "integer").strip().lower()
+        explicit_domains = any(
+            f"{variable}_domain" in request.args
+            for variable in (n_sym, x_sym, y_sym)
+        )
+        variable_domains = (
+            {
+                variable: request.args.get(
+                    f"{variable}_domain", "all"
+                ).strip().lower()
+                for variable in (n_sym, x_sym, y_sym)
+            }
+            if explicit_domains else None
+        )
+        if variable_domains is not None:
+            for variable, domain in variable_domains.items():
+                if domain not in {"integer", "rational", "all"}:
+                    raise ValueError(
+                        f"{variable}_domain must be integer, rational "
+                        "(non-integers), or all."
+                    )
+            # Coordinate constraints supersede the old tuple-wide filter.
+            point_type = (
+                "integer"
+                if all(domain == "integer" for domain in variable_domains.values())
+                else "all"
+            )
+            n_denom = 1
+        coprime_nx = request.args.get("coprime_nx", "0") == "1"
+        if coprime_nx and not (
+            variable_domains is not None
+            and variable_domains[n_sym] == variable_domains[x_sym] == "integer"
+            or variable_domains is None and point_type == "integer" and n_denom == 1
+        ):
+            raise ValueError("gcd(n, x) = 1 requires integer domains for n and x.")
         rational_height = int(request.args.get("rational_height", 12))
         solution_limit = int(request.args.get("solution_limit", 2_000))
         projection_mode = request.args.get(
@@ -1977,6 +2014,8 @@ def api_diophantine():  # noqa: C901
             "adaptive",
         ).strip().lower()
         prefer_integer_y = request.args.get("prefer_integer_y", "1") != "0"
+        if variable_domains is not None and variable_domains[y_sym] == "rational":
+            prefer_integer_y = False
         deep_engine = request.args.get("deep_engine", "off").strip().lower()
         descent_depth = int(
             request.args.get("descent_depth", _DEFAULT_DESCENT_DEPTH)
@@ -2008,7 +2047,33 @@ def api_diophantine():  # noqa: C901
         return _sse_error_response(str(exc))
 
     def sse(obj: dict) -> str:
+        if obj.get("type") in {"start", "done"}:
+            obj["variable_domains"] = (
+                {str(variable): domain for variable, domain in variable_domains.items()}
+                if variable_domains is not None else None
+            )
+            obj["coprime_nx"] = coprime_nx
         return f"data: {json.dumps(obj)}\n\n"
+
+    def point_allowed(point: dict) -> bool:
+        """Apply the same constraints before every exact engine emits a point."""
+        if skip_zero_n and point[n_sym] == 0:
+            return False
+        if skip_zero_x and point[x_sym] == 0:
+            return False
+        if variable_domains is not None:
+            if any(
+                not value_matches_domain(point[variable], domain)
+                for variable, domain in variable_domains.items()
+            ):
+                return False
+        elif point_type == "rational" and point_is_integral(point):
+            return False
+        elif point_type == "integer" and not point_is_integral(point):
+            return False
+        return not coprime_nx or math.gcd(
+            point[n_sym].numerator, point[x_sym].numerator
+        ) == 1
 
     def generate():  # noqa: C901
         if not eq_str:
@@ -2061,6 +2126,19 @@ def api_diophantine():  # noqa: C901
                         if prefer_integer_y
                         else (y_sym, x_sym, n_sym)
                     )
+                    # A non-integer domain can have no scanned fractions at a
+                    # small H, while solving that coordinate is still useful.
+                    # Keep every feasible projection instead of aborting the
+                    # whole sweep at the first empty scan domain.
+                    nonempty_scan_domains = {
+                        variable: domain_value_count(domain_values(
+                            *bounds[variable], rational_height,
+                            variable_domains[variable]
+                            if variable_domains is not None else "all",
+                        )) > 0
+                        for variable in (n_sym, x_sym, y_sym)
+                        if variable in expr.free_symbols
+                    }
                     plans = [
                         build_exact_rational_plan(
                             expr,
@@ -2071,9 +2149,14 @@ def api_diophantine():  # noqa: C901
                             integral_priority_variable=(
                                 y_sym if prefer_integer_y else None
                             ),
+                            variable_domains=variable_domains,
                         )
                         for variable in projection_order
                         if variable in expr.free_symbols
+                        and all(
+                            nonempty for other, nonempty in nonempty_scan_domains.items()
+                            if other != variable
+                        )
                     ]
                 else:
                     plans = [
@@ -2085,11 +2168,14 @@ def api_diophantine():  # noqa: C901
                             integral_priority_variable=(
                                 y_sym if prefer_integer_y else None
                             ),
+                            variable_domains=variable_domains,
                         )
                     ]
                 if not plans:
                     raise ExactRationalSearchError(
-                        "The equation contains no searchable variable."
+                        "No projection has admissible values for its scanned "
+                        "coordinates. Increase the rational height or widen "
+                        "the intervals for the selected domains."
                     )
             except Exception as exc:  # noqa: BLE001
                 yield sse({
@@ -2148,6 +2234,10 @@ def api_diophantine():  # noqa: C901
             )
             if len(plans) == 1:
                 scope = plans[0].scope()
+            elif variable_domains is not None:
+                scope = "Deep exact projection sweep. " + " ".join(
+                    plan.scope() for plan in plans
+                )
             else:
                 scope = (
                     "Deep exact projection sweep solves "
@@ -2187,6 +2277,18 @@ def api_diophantine():  # noqa: C901
                 if normalized_square_plan is not None:
                     scope += f" {normalized_square_plan.scope()}"
             exclusions = []
+            if variable_domains is not None:
+                domain_labels = {
+                    "integer": "integers",
+                    "rational": "non-integer rationals",
+                    "all": "rationals including integers",
+                }
+                scope += " Required domains: " + "; ".join(
+                    f"{variable}: {domain_labels[domain]}"
+                    for variable, domain in variable_domains.items()
+                ) + "."
+            if coprime_nx:
+                scope += " Only coprime n and x with gcd(n, x) = 1 are returned."
             if skip_zero_n:
                 exclusions.append("n = 0")
             if skip_zero_x:
@@ -2224,7 +2326,9 @@ def api_diophantine():  # noqa: C901
                 if n_sym in plan.scan_variables:
                     n_scan_count = max(
                         n_scan_count,
-                        len(plan.scan_values[plan.scan_variables.index(n_sym)]),
+                        domain_value_count(
+                            plan.scan_values[plan.scan_variables.index(n_sym)]
+                        ),
                     )
             yield sse({
                 "type": "start",
@@ -2315,6 +2419,25 @@ def api_diophantine():  # noqa: C901
                         ),
                     })
                     return
+                if variable_domains is not None and not value_matches_domain(
+                    default, variable_domains[variable]
+                ):
+                    default = next(
+                        iter(domain_values(
+                            lower, upper, rational_height, variable_domains[variable]
+                        )),
+                        None,
+                    )
+                    if default is None:
+                        yield sse({
+                            "type": "error",
+                            "message": (
+                                f"No admissible {variable_domains[variable]} value "
+                                f"for free variable {variable} in its interval "
+                                f"at height {rational_height}."
+                            ),
+                        })
+                        return
                 defaults[variable] = default
 
             t_start = time.monotonic()
@@ -2327,6 +2450,121 @@ def api_diophantine():  # noqa: C901
             seen_points: set[tuple[Fraction, Fraction, Fraction]] = set()
             batch: list[dict] = []
             progress_step = max(1, candidate_count // 200)
+
+            def check_search_time():
+                if time.monotonic() - t_start >= _SOFT_TIMEOUT:
+                    raise TimeoutError
+
+            def free_integer_values(variable):
+                """Try simple representatives, then the remaining interval."""
+                lower, upper = bounds[variable]
+                preferred = (int(defaults[variable]), 0, 1, -1)
+                seen = set()
+                for value in preferred:
+                    if value in seen:
+                        continue
+                    seen.add(value)
+                    if lower <= value <= upper and not (
+                        value == 0 and (
+                            variable == n_sym and skip_zero_n
+                            or variable == x_sym and skip_zero_x
+                        )
+                    ):
+                        check_search_time()
+                        yield Fraction(value)
+                for value in range(lower, upper + 1):
+                    check_search_time()
+                    if value not in seen:
+                        yield Fraction(value)
+
+            def first_coprime_value(variable, other):
+                # gcd(0, v) = 1 permits only v = +/-1, even for huge intervals.
+                if other == 0:
+                    lower, upper = bounds[variable]
+                    return next(
+                        (Fraction(value) for value in (1, -1)
+                         if lower <= value <= upper),
+                        None,
+                    )
+                return next(
+                    (value for value in free_integer_values(variable)
+                     if math.gcd(value.numerator, other.numerator) == 1),
+                    None,
+                )
+
+            def with_free_representatives(point):
+                """Choose absent integer coordinates jointly with coprimality."""
+                if not coprime_nx:
+                    return point
+                if point[n_sym].denominator != 1 or point[x_sym].denominator != 1:
+                    return None
+                if math.gcd(point[n_sym].numerator, point[x_sym].numerator) == 1:
+                    return point
+                free = [variable for variable in (n_sym, x_sym) if variable in defaults]
+                if not free:
+                    return None
+                if len(free) == 1:
+                    variable = free[0]
+                    other = x_sym if variable == n_sym else n_sym
+                    value = first_coprime_value(variable, point[other])
+                    if value is None:
+                        return None
+                    return {**point, variable: value}
+                # Both n and x are absent: explore the shorter interval first.
+                outer, inner = sorted(
+                    free, key=lambda variable: bounds[variable][1] - bounds[variable][0]
+                )
+                for outer_value in free_integer_values(outer):
+                    inner_value = first_coprime_value(inner, outer_value)
+                    if inner_value is not None:
+                        return {**point, outer: outer_value, inner: inner_value}
+                return None
+
+            def infinite_fiber_witness(plan, assignment, point_base):
+                """Find a domain-valid witness outside the finite set of poles."""
+                from sympy import Poly, QQ, Rational, cancel  # noqa: PLC0415
+
+                variable = plan.solve_variable
+                denominator = cancel(expr).as_numer_denom()[1].subs({
+                    symbol: Rational(value.numerator, value.denominator)
+                    for symbol, value in assignment.items()
+                })
+                denominator = Poly(denominator, variable, domain=QQ)
+                if denominator.is_zero:
+                    return None
+                count = int(denominator.degree()) + 1
+                noninteger = (
+                    variable_domains is not None
+                    and variable_domains[variable] == "rational"
+                    or variable_domains is None and point_type == "rational"
+                    and point_is_integral(point_base)
+                )
+                if noninteger:
+                    candidates = (Fraction(2 * index + 1, 2) for index in range(count))
+                elif coprime_nx and variable in (n_sym, x_sym):
+                    other = x_sym if variable == n_sym else n_sym
+                    anchor = point_base[other]
+                    if other in defaults and anchor == 0:
+                        lower, upper = bounds[other]
+                        anchor = Fraction(1 if upper >= 1 else -1 if lower <= -1 else 0)
+                    # Every 1 + k*|anchor| is coprime to a nonzero anchor.
+                    # For anchor 0 there are only two admissible witnesses.
+                    candidates = (
+                        (Fraction(1 + index * abs(anchor.numerator)) for index in range(count))
+                        if anchor else (Fraction(1), Fraction(-1))
+                    )
+                else:
+                    first = int(
+                        variable == n_sym and skip_zero_n
+                        or variable == x_sym and skip_zero_x
+                    )
+                    candidates = (Fraction(first + index) for index in range(count))
+                for candidate in candidates:
+                    check_search_time()
+                    point = with_free_representatives({**point_base, variable: candidate})
+                    if point is not None and point_allowed(point) and plan.verifies(point):
+                        return point
+                return None
 
             def emit_done(
                 *,
@@ -2368,6 +2606,9 @@ def api_diophantine():  # noqa: C901
                     skip_zero_n=skip_zero_n,
                     skip_zero_m=skip_zero_x,
                     result_limit=solution_limit,
+                    point_filter=lambda candidate: point_allowed({
+                        n_sym: candidate.n, x_sym: candidate.m, y_sym: candidate.y,
+                    }),
                 )
                 # Preserve a small compatibility block for the established
                 # normalized engine when a response cap cannot hold the signed
@@ -2375,7 +2616,9 @@ def api_diophantine():  # noqa: C901
                 # catalog, family results retain priority.
                 eq171_point_budget = solution_limit
                 if (
-                    normalized_square_plan is not None
+                    variable_domains is None
+                    and not coprime_nx
+                    and normalized_square_plan is not None
                     and solution_limit
                     < 2 * eq171_search.catalog_rows_in_bounds
                 ):
@@ -2425,6 +2668,10 @@ def api_diophantine():  # noqa: C901
                     ),
                 })
                 for generated in eq171_search.points[:eq171_point_budget]:
+                    if not point_allowed({
+                        n_sym: generated.n, x_sym: generated.m, y_sym: generated.y,
+                    }):
+                        continue
                     point_key = (generated.n, generated.m, generated.y)
                     if point_key in seen_points:
                         continue
@@ -2544,13 +2791,7 @@ def api_diophantine():  # noqa: C901
                 for point, hidden_value, t_value, generated in (
                     normalized_candidates
                 ):
-                    if skip_zero_n and point[n_sym] == 0:
-                        continue
-                    if skip_zero_x and point[x_sym] == 0:
-                        continue
-                    if point_type == "rational" and point_is_integral(point):
-                        continue
-                    if point_type == "integer" and not point_is_integral(point):
+                    if not point_allowed(point):
                         continue
 
                     point_key = (point[n_sym], point[x_sym], point[y_sym])
@@ -2618,11 +2859,8 @@ def api_diophantine():  # noqa: C901
                 for assignment in plan.assignments():
                     assignments_checked += 1
 
-                    if skip_zero_n and assignment.get(n_sym) == 0:
-                        continue
-                    if skip_zero_x and assignment.get(x_sym) == 0:
-                        continue
-
+                    # Exclusions can reject an arbitrarily large integer grid;
+                    # they must not bypass heartbeat and timeout checks.
                     now = time.monotonic()
                     if now - last_hb >= _KEEPALIVE_SEC:
                         yield _SSE_KEEPALIVE
@@ -2632,6 +2870,16 @@ def api_diophantine():  # noqa: C901
                             yield sse({"type": "solutions", "data": batch})
                         yield emit_done(complete=False, reason="time_limit")
                         return
+
+                    if skip_zero_n and assignment.get(n_sym) == 0:
+                        continue
+                    if skip_zero_x and assignment.get(x_sym) == 0:
+                        continue
+                    if (
+                        coprime_nx and n_sym in assignment and x_sym in assignment
+                        and math.gcd(assignment[n_sym].numerator, assignment[x_sym].numerator) != 1
+                    ):
+                        continue
 
                     try:
                         roots, infinite_fiber = plan.roots_for(assignment)
@@ -2647,21 +2895,19 @@ def api_diophantine():  # noqa: C901
                     point_base.update(assignment)
 
                     if infinite_fiber:
-                        infinite_fibers += 1
-                        witness = Fraction(0)
-                        if (
-                            (plan.solve_variable == n_sym and skip_zero_n)
-                            or (plan.solve_variable == x_sym and skip_zero_x)
-                        ):
-                            witness = Fraction(1)
-                        candidate_point = dict(point_base)
-                        candidate_point[plan.solve_variable] = witness
-                        if (
-                            point_type == "rational"
-                            and point_is_integral(candidate_point)
-                        ):
-                            witness = Fraction(1, 2)
-                        roots = [witness]
+                        try:
+                            witness = infinite_fiber_witness(plan, assignment, point_base)
+                        except TimeoutError:
+                            if batch:
+                                yield sse({"type": "solutions", "data": batch})
+                            yield emit_done(complete=False, reason="time_limit")
+                            return
+                        if witness is None:
+                            roots = []
+                        else:
+                            infinite_fibers += 1
+                            point_base.update(witness)
+                            roots = [witness[plan.solve_variable]]
 
                     if prefer_integer_y and plan.solve_variable == y_sym:
                         roots = sorted(
@@ -2679,11 +2925,14 @@ def api_diophantine():  # noqa: C901
                     for root in roots:
                         point = dict(point_base)
                         point[plan.solve_variable] = root
-                        if skip_zero_n and point[n_sym] == 0:
-                            continue
-                        if skip_zero_x and point[x_sym] == 0:
-                            continue
-                        if point_type == "rational" and point_is_integral(point):
+                        try:
+                            point = with_free_representatives(point)
+                        except TimeoutError:
+                            if batch:
+                                yield sse({"type": "solutions", "data": batch})
+                            yield emit_done(complete=False, reason="time_limit")
+                            return
+                        if point is None or not point_allowed(point):
                             continue
 
                         # Independent exact verification protects the
@@ -2711,7 +2960,8 @@ def api_diophantine():  # noqa: C901
                         }
                         if infinite_fiber:
                             solution["family"] = (
-                                f"{plan.solve_variable} is arbitrary on this fiber"
+                                f"{plan.solve_variable} is free subject to the selected "
+                                "domain, exclusions, and coprimality constraints"
                             )
                         batch.append(solution)
                         solutions_found += 1
@@ -2908,6 +3158,8 @@ def api_diophantine():  # noqa: C901
                     key = (x_v, y_v)
                     if key in seen_xy:
                         return False
+                    if coprime_nx and math.gcd(int(n_raw_val), x_v) != 1:
+                        return False
                     try:
                         val = f_exact(n_raw_val, x_v, y_v)
                         ok  = (abs(val) < 0.5) if isinstance(val, float) else (val == 0)
@@ -3071,6 +3323,8 @@ def api_diophantine():  # noqa: C901
                     for x_val in range(_bx_s, _bx_e):
                         if skip_zero_x and x_val == 0:
                             continue
+                        if coprime_nx and math.gcd(int(n_raw_val), x_val) != 1:
+                            continue
                         x_float = float(x_val)
 
                         # Vectorised scan over the entire y range at once
@@ -3163,6 +3417,8 @@ def api_diophantine():  # noqa: C901
                     _bx_e = min(_bx_s + _POLY_CHUNK, x_max + 1)
                     for x_val in range(_bx_s, _bx_e):
                         if skip_zero_x and x_val == 0:
+                            continue
+                        if coprime_nx and math.gcd(int(n_raw_val), x_val) != 1:
                             continue
                         ok = False
                         try:

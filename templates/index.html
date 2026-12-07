@@ -217,7 +217,7 @@
             <input id="n-max" class="num-input" type="text" inputmode="numeric"
                    pattern="-?[0-9]+" value="10" />
           </div>
-          <div class="range-field">
+          <div class="range-field" id="n-denom-field">
             <label class="param-label" for="n-denom">
               n denominator
               <span class="tooltip-wrap">
@@ -425,11 +425,49 @@
           Variables: <code>n</code>, <code>x</code>, <code>y</code>.
           Use <code>**</code> for powers, <code>*</code> for multiplication
           (implicit like <code>2x</code> also works).
-          Strategy is auto-detected:
-          <strong>polynomial root-finding</strong> when polynomial in y (fast, no y-range needed);
-          <strong>3D brute-force</strong> when y is in an exponent or radical (uses y&thinsp;min/max below);
-          <strong>2-variable scan</strong> when y is absent.
+          Choose a number domain for each variable before running the search.
         </p>
+        <fieldset class="gen-domain-settings">
+          <legend class="param-label">Number domain for each variable</legend>
+          <div class="gen-domain-grid">
+            <label class="range-field" for="gen-n-domain">
+              <span class="param-label">n domain</span>
+              <select id="gen-n-domain" class="mode-select">
+                <option value="integer">Integers only (&#x2124;)</option>
+                <option value="rational">Rational non-integers (&#x211A; &#x2216; &#x2124;)</option>
+                <option value="all">All rational numbers (&#x211A;)</option>
+              </select>
+            </label>
+            <label class="range-field" for="gen-x-domain">
+              <span class="param-label">x domain</span>
+              <select id="gen-x-domain" class="mode-select">
+                <option value="integer">Integers only (&#x2124;)</option>
+                <option value="rational">Rational non-integers (&#x211A; &#x2216; &#x2124;)</option>
+                <option value="all">All rational numbers (&#x211A;)</option>
+              </select>
+            </label>
+            <label class="range-field" for="gen-y-domain">
+              <span class="param-label">y domain</span>
+              <select id="gen-y-domain" class="mode-select">
+                <option value="integer">Integers only (&#x2124;)</option>
+                <option value="rational">Rational non-integers (&#x211A; &#x2216; &#x2124;)</option>
+                <option value="all">All rational numbers (&#x211A;)</option>
+              </select>
+            </label>
+          </div>
+          <p class="hint">Rational non-integers excludes every integer, including zero. All rational numbers includes integers and fractions.</p>
+          <label class="chk-label gen-coprime-control">
+            <input id="gen-coprime-nx" type="checkbox" aria-describedby="gen-coprime-help" />
+            <span>Require gcd(n, x) = 1</span>
+          </label>
+          <p class="hint" id="gen-coprime-help">Available when n and x are both set to integers only.</p>
+          <div id="gen-rational-settings" hidden>
+            <label class="param-label" for="gen-rational-height">Rational height H</label>
+            <input id="gen-rational-height" class="num-input" type="number" min="1" max="250" step="1" value="12" required />
+            <p class="hint">Scanned integer variables cover their full chosen intervals. Scanned fractions p/q satisfy max(|p|, q) &#x2264; H. One coordinate is solved exactly with no magnitude bound, while respecting its selected number domain. Fractional searches require a polynomial or rational-polynomial equation.</p>
+          </div>
+          <p class="hint" id="gen-integer-engine-help">Integer search uses the configured n and x intervals; polynomial roots in y are solved without a y bound. Other equations use the configured y interval.</p>
+        </fieldset>
         <!-- x range for general mode -->
         <div class="range-group" style="margin-top:10px">
           <div class="range-field">
@@ -450,9 +488,8 @@
               <span class="tooltip-wrap">
                 <span class="tooltip-icon">?</span>
                 <span class="tooltip-text">
-                  Only used when y appears in an exponent or radical
-                  (e.g.&nbsp;x^y&nbsp;=&nbsp;n). For polynomial equations
-                  all y values are found automatically.
+                  Applies when y is a scanned coordinate. When y is solved
+                  by exact root-finding, its magnitude is unbounded.
                 </span>
               </span>
             </label>

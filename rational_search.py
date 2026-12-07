@@ -2,8 +2,8 @@
 
 The search is deliberately explicit about scope:
 
-* two coordinates are enumerated as reduced fractions p/q with
-  max(|p|, q) <= ``height`` inside their configured intervals;
+* two coordinates are enumerated inside their configured intervals, as integers
+  or reduced fractions p/q with max(|p|, q) <= ``height`` as selected;
 * the remaining coordinate is chosen adaptively and solved exactly over Q;
 * the solved coordinate has no height or magnitude bound.
 
@@ -91,6 +91,52 @@ def _as_fraction(value) -> Fraction:
     raise ExactRationalSearchError(
         f"Coefficient evaluation produced a non-rational value: {value!r}."
     )
+
+
+def value_matches_domain(value: Fraction | int, domain: str) -> bool:
+    """Test a coordinate against Z, nonintegral Q, or all of Q exactly."""
+    if domain not in {"integer", "rational", "all"}:
+        raise ExactRationalSearchError(
+            "Variable domains must be integer, rational, or all."
+        )
+    denominator = _as_fraction(value).denominator
+    return (
+        domain == "all"
+        or (domain == "integer" and denominator == 1)
+        or (domain == "rational" and denominator != 1)
+    )
+
+
+def domain_values(
+    lower: int,
+    upper: int,
+    height: int,
+    domain: str,
+) -> Sequence[Fraction | int]:
+    """Enumerate a scan domain without applying a rational height to integers.
+
+    Integer intervals remain lazy, including intervals with enormous endpoints.
+    Fractional domains use the existing bounded projective-height enumeration.
+    """
+    value_matches_domain(0, domain)  # Validate even empty search intervals.
+    if lower > upper:
+        raise ExactRationalSearchError("Search interval minimum exceeds maximum.")
+    if domain == "integer":
+        return range(lower, upper + 1)
+    return tuple(
+        value
+        for value in reduced_rationals(lower, upper, height)
+        if value_matches_domain(value, domain)
+    )
+
+
+def domain_value_count(values: Sequence[Fraction | int]) -> int:
+    """Count candidates without overflowing len() for a large integer range."""
+    if isinstance(values, range):
+        if values.step > 0:
+            return max(0, (values.stop - values.start - 1) // values.step + 1)
+        return max(0, (values.start - values.stop - 1) // -values.step + 1)
+    return len(values)
 
 
 def _sqrt_fraction(value: Fraction) -> Fraction | None:
@@ -1444,7 +1490,7 @@ class ExactRationalPlan:
 
     solve_variable: Symbol
     scan_variables: tuple[Symbol, ...]
-    scan_values: tuple[tuple[Fraction, ...], ...]
+    scan_values: tuple[Sequence[Fraction | int], ...]
     coefficient_functions: tuple
     equation_variables: tuple[Symbol, ...]
     equation_function: object
@@ -1453,20 +1499,31 @@ class ExactRationalPlan:
     polynomial_degree: int
     height: int
     bounds: Mapping[Symbol, tuple[int, int]]
+    variable_domains: Mapping[Symbol, str] | None = None
 
     @property
     def candidate_count(self) -> int:
         count = 1
         for values in self.scan_values:
-            count *= len(values)
+            count *= domain_value_count(values)
         return count
 
     def assignments(self) -> Iterator[dict[Symbol, Fraction]]:
-        if not self.scan_variables:
-            yield {}
-            return
-        for values in product(*self.scan_values):
-            yield dict(zip(self.scan_variables, values))
+        # itertools.product materializes each input before yielding. Nested
+        # iteration keeps integer ranges lazy so time limits can be enforced
+        # between assignments even when a user supplies enormous intervals.
+        assignment: dict[Symbol, Fraction] = {}
+
+        def visit(index: int) -> Iterator[dict[Symbol, Fraction]]:
+            if index == len(self.scan_variables):
+                yield dict(assignment)
+                return
+            variable = self.scan_variables[index]
+            for value in self.scan_values[index]:
+                assignment[variable] = _as_fraction(value)
+                yield from visit(index + 1)
+
+        yield from visit(0)
 
     def roots_for(
         self,
@@ -1477,10 +1534,20 @@ class ExactRationalPlan:
             _as_fraction(function(*arguments))
             for function in self.coefficient_functions
         )
-        return rational_roots(coefficients, self.solve_variable)
+        roots, infinite = rational_roots(coefficients, self.solve_variable)
+        if self.variable_domains is not None:
+            domain = self.variable_domains[self.solve_variable]
+            roots = [root for root in roots if value_matches_domain(root, domain)]
+        return roots, infinite
 
     def verifies(self, point: Mapping[Symbol, Fraction]) -> bool:
         """Independently substitute a point using exact rational arithmetic."""
+        if self.variable_domains is not None and not all(
+            value_matches_domain(point[variable], domain)
+            for variable, domain in self.variable_domains.items()
+            if variable in self.equation_variables
+        ):
+            return False
         arguments = [point[variable] for variable in self.equation_variables]
         return (
             self.denominator_function(*arguments) != 0
@@ -1488,7 +1555,28 @@ class ExactRationalPlan:
         )
 
     def scope(self) -> str:
-        if self.scan_variables:
+        domain_names = {
+            "integer": "integer",
+            "rational": "non-integer rational",
+            "all": "rational (including integer)",
+        }
+        if self.scan_variables and self.variable_domains is not None:
+            descriptions = []
+            for variable in self.scan_variables:
+                domain = self.variable_domains[variable]
+                lower, upper = self.bounds[variable]
+                description = (
+                    f"every {domain_names[domain]} value of {variable} "
+                    f"in [{lower}, {upper}]"
+                )
+                if domain != "integer":
+                    description += (
+                        " in reduced form with "
+                        f"max(|numerator|, denominator) <= {self.height}"
+                    )
+                descriptions.append(description)
+            scan_text = "Enumerates " + "; ".join(descriptions)
+        elif self.scan_variables:
             scanned = ", ".join(str(variable) for variable in self.scan_variables)
             scan_text = (
                 f"Every reduced rational value of {scanned} inside the configured "
@@ -1496,8 +1584,13 @@ class ExactRationalPlan:
             )
         else:
             scan_text = "The equation has no enumerated coordinate"
+        solved_domain = (
+            domain_names[self.variable_domains[self.solve_variable]]
+            if self.variable_domains is not None
+            else "rational"
+        )
         scope = (
-            f"{scan_text}; for each assignment, every rational "
+            f"{scan_text}; for each assignment, every {solved_domain} "
             f"{self.solve_variable}-root is solved exactly with no magnitude bound."
         )
         if self.has_variable_denominator:
@@ -1515,6 +1608,7 @@ def build_exact_rational_plan(
     height: int,
     preferred_solve_variable: Symbol | None = None,
     integral_priority_variable: Symbol | None = None,
+    variable_domains: Mapping[Symbol, str] | None = None,
 ) -> ExactRationalPlan:
     """Compile an exact-rational projection for a rational polynomial."""
     active_variables = tuple(
@@ -1522,6 +1616,14 @@ def build_exact_rational_plan(
     )
     if not active_variables:
         raise ExactRationalSearchError("The equation contains no searchable variable.")
+    domains = None
+    if variable_domains is not None:
+        domains = {
+            variable: variable_domains.get(variable, "all")
+            for variable in variables
+        }
+        for domain in domains.values():
+            value_matches_domain(0, domain)
     try:
         normalized_expression = cancel(expression)
         numerator, denominator = normalized_expression.as_numer_denom()
@@ -1538,10 +1640,17 @@ def build_exact_rational_plan(
         ) from exc
 
     candidate_values = {
-        variable: tuple(reduced_rationals(*bounds[variable], height))
+        variable: domain_values(
+            *bounds[variable],
+            height,
+            domains[variable] if domains is not None else "all",
+        )
         for variable in active_variables
     }
-    if integral_priority_variable in candidate_values:
+    if (
+        integral_priority_variable in candidate_values
+        and not isinstance(candidate_values[integral_priority_variable], range)
+    ):
         candidate_values[integral_priority_variable] = tuple(
             sorted(
                 candidate_values[integral_priority_variable],
@@ -1552,15 +1661,16 @@ def build_exact_rational_plan(
         variable
         for variable in active_variables
         if all(
-            candidate_values[other]
+            domain_value_count(candidate_values[other]) > 0
             for other in active_variables
             if other != variable
         )
     ]
     if not feasible_solve_variables:
         raise ExactRationalSearchError(
-            "At least two configured intervals contain no rational value at "
-            "this height. Increase H or widen the intervals."
+            "At least two configured intervals contain no admissible value "
+            "in the selected domains at this height. Increase H, widen the "
+            "intervals, or change the variable domains."
         )
 
     if preferred_solve_variable is not None:
@@ -1580,7 +1690,7 @@ def build_exact_rational_plan(
             feasible_solve_variables,
             key=lambda variable: (
                 degrees[variable],
-                -len(candidate_values[variable]),
+                -domain_value_count(candidate_values[variable]),
                 preference.get(str(variable), 3),
             ),
         )
@@ -1613,6 +1723,7 @@ def build_exact_rational_plan(
         polynomial_degree=degrees[solve_variable],
         height=height,
         bounds=bounds,
+        variable_domains=domains,
     )
 
 

@@ -247,6 +247,24 @@ function computeArithObs(solutions: Solution[], expr: string, isEllipticMode: bo
 
   return obs;
 }
+type VariableDomain = "integer" | "rational" | "all";
+type VariableDomains = Record<"n" | "x" | "y", VariableDomain>;
+const GENERAL_VARIABLES = ["n", "x", "y"] as const;
+const DOMAIN_LABELS: Record<VariableDomain, string> = {
+  integer: "Integers (ℤ)",
+  rational: "Rational non-integers (ℚ ∖ ℤ)",
+  all: "Rationals including integers (ℚ)",
+};
+const DEFAULT_DOMAINS: VariableDomains = { n: "all", x: "all", y: "all" };
+
+function parseVariableDomain(value: unknown): VariableDomain {
+  return value === "integer" || value === "rational" ? value : "all";
+}
+
+function domainSummary(domains: VariableDomains): string {
+  return GENERAL_VARIABLES.map(variable => `${variable}: ${DOMAIN_LABELS[domains[variable]]}`).join("; ");
+}
+
 interface HistoryItem {
   id: string; equation: string; nMin: string; nMax: string; nDenom: string;
   xMode: string; xMin: string; xMax: string; pinned: boolean;
@@ -256,6 +274,9 @@ interface HistoryItem {
   xStartExpr?: string; xEndExpr?: string; xStepExpr?: string;
   genEq?: string; genXMin?: string; genXMax?: string; genYMin?: string; genYMax?: string;
   genPointType?: "integer" | "rational" | "all";
+  genDomains?: VariableDomains;
+  genCoprimeNX?: boolean;
+  genVarMode?: "2var" | "3var";
   genRationalHeight?: string; genSolutionLimit?: string;
   genProjectionMode?: "adaptive" | "all";
   genPreferIntegerY?: boolean;
@@ -414,7 +435,10 @@ export default function SolverPage() {
   const [genXMax, setGenXMax] = useState("50");
   const [genYMin, setGenYMin] = useState("-1000");
   const [genYMax, setGenYMax] = useState("1000");
-  const [genPointType, setGenPointType] = useState<"integer"|"rational"|"all">("all");
+  const [genDomains, setGenDomains] = useState<VariableDomains>(DEFAULT_DOMAINS);
+  const [genCoprimeNX, setGenCoprimeNX] = useState(false);
+  const genPointType = GENERAL_VARIABLES.every(variable => genDomains[variable] === "integer") ? "integer" : "all";
+  const genCanRequireCoprime = genDomains.n === "integer" && genDomains.x === "integer";
   const [genRationalHeight, setGenRationalHeight] = useState("12");
   const [genSolutionLimit, setGenSolutionLimit] = useState("2000");
   const [genProjectionMode, setGenProjectionMode] = useState<"adaptive"|"all">("all");
@@ -560,7 +584,34 @@ export default function SolverPage() {
     const hideUntil = parseInt(localStorage.getItem(BMC_KEY) || "0", 10);
     setShowBmc(Date.now() > hideUntil);
     const p = new URLSearchParams(window.location.search);
-    if (p.get("expr")) {
+    if (p.get("eq")) {
+      setSolverMode("gen");
+      setGenEq(p.get("eq")!);
+      const domains: VariableDomains = {
+        n: parseVariableDomain(p.get("n_domain")),
+        x: parseVariableDomain(p.get("x_domain")),
+        y: parseVariableDomain(p.get("y_domain")),
+      };
+      setGenDomains(domains);
+      setGenCoprimeNX(p.get("coprime_nx") === "1" && domains.n === "integer" && domains.x === "integer");
+      if (p.get("n_min")) setNMin(p.get("n_min")!);
+      if (p.get("n_max")) setNMax(p.get("n_max")!);
+      if (p.get("x_min")) setGenXMin(p.get("x_min")!);
+      if (p.get("x_max")) setGenXMax(p.get("x_max")!);
+      if (p.get("y_min")) setGenYMin(p.get("y_min")!);
+      if (p.get("y_max")) setGenYMax(p.get("y_max")!);
+      if (p.get("rational_height")) setGenRationalHeight(p.get("rational_height")!);
+      if (p.get("solution_limit")) setGenSolutionLimit(p.get("solution_limit")!);
+      if (p.has("projection_mode")) setGenProjectionMode(p.get("projection_mode") === "all" ? "all" : "adaptive");
+      if (p.has("prefer_integer_y")) setGenPreferIntegerY(p.get("prefer_integer_y") !== "0");
+      const sharedEngine = p.get("deep_engine");
+      if (sharedEngine === "off" || sharedEngine === "native" || sharedEngine === "auto" || sharedEngine === "sage") setDeepEngine(sharedEngine);
+      if (p.get("descent_depth")) setDescentDepth(p.get("descent_depth")!);
+      if (p.has("proof_certificate")) setProofCertificate(p.get("proof_certificate") !== "0");
+      if (p.has("three_descent")) setThreeDescent(p.get("three_descent") === "1");
+      setSkipZeroN(p.get("skip_zero_n") === "1");
+      setSkipZeroX(p.get("skip_zero_x") === "1");
+    } else if (p.get("expr")) {
       setExpr(p.get("expr")!);
       if (p.get("n_min")) setNMin(p.get("n_min")!);
       if (p.get("n_max")) setNMax(p.get("n_max")!);
@@ -784,12 +835,15 @@ export default function SolverPage() {
     const p = new URLSearchParams({
       eq: genEq.trim(), x_min: genXMin, x_max: genXMax,
       y_min: genYMin, y_max: genYMax,
-      n_min: nMin, n_max: nMax, n_denom: nDenom,
+      n_min: nMin, n_max: nMax, n_denom: "1",
       point_type: genPointType,
+      n_domain: genDomains.n,
+      x_domain: genDomains.x,
+      y_domain: genDomains.y,
       rational_height: genRationalHeight,
       solution_limit: genSolutionLimit,
       projection_mode: genProjectionMode,
-      prefer_integer_y: genPreferIntegerY ? "1" : "0",
+      prefer_integer_y: genPreferIntegerY && genDomains.y !== "rational" ? "1" : "0",
       deep_engine: deepEngine,
       descent_depth: descentDepth,
       proof_certificate: proofCertificate ? "1" : "0",
@@ -797,7 +851,17 @@ export default function SolverPage() {
     });
     if (skipZeroN) p.set("skip_zero_n", "1");
     if (skipZeroX) p.set("skip_zero_x", "1");
+    if (genCoprimeNX && genCanRequireCoprime) p.set("coprime_nx", "1");
     return "/api/diophantine?" + p.toString();
+  }
+
+  function changeGeneralDomain(variable: keyof VariableDomains, value: VariableDomain) {
+    const domains = { ...genDomains, [variable]: value };
+    setGenDomains(domains);
+    if (domains.n !== "integer" || domains.x !== "integer") setGenCoprimeNX(false);
+    setPointFilter("all");
+    setProofState("idle");
+    setProofData(null);
   }
 
   /* ── Stop search ─────────────────────────────────────────────────────── */
@@ -810,6 +874,7 @@ export default function SolverPage() {
 
   /* ── Infeasibility proof ────────────────────────────────────────── */
   const attemptProof = useCallback(async () => {
+    if (solverMode === "gen" && genPointType !== "integer") return;
     setProofState("loading");
     setProofData(null);
     try {
@@ -827,7 +892,7 @@ export default function SolverPage() {
       setProofData({ ok: false, error: String(e) });
       setProofState("failed");
     }
-  }, [solverMode, expr, genEq]);
+  }, [solverMode, expr, genEq, genPointType]);
 
   /* ── Start search ────────────────────────────────────────────────────── */
   const startSearch = useCallback(() => {
@@ -854,19 +919,21 @@ export default function SolverPage() {
     searchMetaRef.current = {
       mode: solverMode, equation: solverMode==="gen" ? genEq.trim() : `y² = ${expr.trim()}`,
       threeUnknowns: solverMode === "ec" ? ecVarMode === "3var" : genVarMode === "3var",
-      nMin: ecVarMode==="2var" ? nSingle : nMin,
-      nMax: ecVarMode==="2var" ? nSingle : nMax,
-      nDenom: ecVarMode==="2var" ? "1" : nDenom,
+      nMin: solverMode === "ec" && ecVarMode==="2var" ? nSingle : nMin,
+      nMax: solverMode === "ec" && ecVarMode==="2var" ? nSingle : nMax,
+      nDenom: solverMode === "gen" || ecVarMode==="2var" ? "1" : nDenom,
       xMode, xMin, xMax, xScaleFactor, xCenterExpr, xHalfWidth,
       xDivisorPoly, xDivisorMax, xStartExpr, xEndExpr, xStepExpr,
       genEq: genEq.trim(), genXMin, genXMax, genYMin, genYMax,
       genPointType, genRationalHeight, genSolutionLimit,
+      genDomains: { ...genDomains }, genCoprimeNX, genVarMode,
       genProjectionMode, genPreferIntegerY,
       deepEngine, descentDepth, proofCertificate, threeDescent,
       skipZeroN, skipZeroX, startedAt: Date.now(),
     };
 
     setIsSearching(true);
+    if (solverMode === "gen") setPointFilter("all");
     setStatusMsg(t("status-starting")); setStatusCls("status-running");
 
     const url = solverMode === "gen" ? buildDiophURL() : buildSearchURL();
@@ -984,6 +1051,7 @@ export default function SolverPage() {
       xStartExpr, xEndExpr, xStepExpr, skipZeroN, skipZeroX,
       genEq, genXMin, genXMax, genYMin, genYMax,
       genPointType, genRationalHeight, genSolutionLimit,
+      genDomains, genCoprimeNX, genCanRequireCoprime,
       genProjectionMode, genPreferIntegerY, deepEngine, descentDepth,
       proofCertificate, threeDescent]);
 
@@ -1003,6 +1071,9 @@ export default function SolverPage() {
       genEq: meta.genEq, genXMin: meta.genXMin, genXMax: meta.genXMax,
       genYMin: meta.genYMin, genYMax: meta.genYMax,
       genPointType: meta.genPointType,
+      genDomains: meta.genDomains,
+      genCoprimeNX: meta.genCoprimeNX,
+      genVarMode: meta.genVarMode,
       genRationalHeight: meta.genRationalHeight,
       genSolutionLimit: meta.genSolutionLimit,
       genProjectionMode: meta.genProjectionMode,
@@ -1012,7 +1083,12 @@ export default function SolverPage() {
       skipZeroN: meta.skipZeroN, skipZeroX: meta.skipZeroX,
     };
     setHistory(prev => {
-      const next = [item, ...prev.filter(h => h.equation !== item.equation).slice(0, MAX_HISTORY - 1)];
+      const next = [item, ...prev.filter(h => h.equation !== item.equation || (
+        item.mode === "gen" && (
+          JSON.stringify(h.genDomains) !== JSON.stringify(item.genDomains)
+          || Boolean(h.genCoprimeNX) !== Boolean(item.genCoprimeNX)
+        )
+      )).slice(0, MAX_HISTORY - 1)];
       localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
       return next;
     });
@@ -1023,7 +1099,19 @@ export default function SolverPage() {
       setSolverMode("gen"); setGenEq(h.genEq || "");
       setGenXMin(h.genXMin || "-50"); setGenXMax(h.genXMax || "50");
       setGenYMin(h.genYMin || "-1000"); setGenYMax(h.genYMax || "1000");
-      setGenPointType(h.genPointType || "all");
+      const fallbackDomain = h.genPointType === "integer" ? "integer" : "all";
+      const domains: VariableDomains = {
+        n: parseVariableDomain(h.genDomains?.n ?? fallbackDomain),
+        x: parseVariableDomain(h.genDomains?.x ?? fallbackDomain),
+        y: parseVariableDomain(h.genDomains?.y ?? fallbackDomain),
+      };
+      setGenDomains(domains);
+      setGenCoprimeNX(Boolean(h.genCoprimeNX && domains.n === "integer" && domains.x === "integer"));
+      setGenVarMode(h.genVarMode || "3var");
+      setPointFilter("all");
+      if (!h.genDomains && h.genPointType === "rational") {
+        showToast("This older search used a whole-point filter. Choose the domain for each variable before rerunning.");
+      }
       setGenRationalHeight(h.genRationalHeight || "12");
       setGenSolutionLimit(h.genSolutionLimit || "2000");
       setGenProjectionMode(h.genProjectionMode || "all");
@@ -1638,7 +1726,11 @@ export default function SolverPage() {
 
   /* ── Export ───────────────────────────────────────────────────────────── */
   function exportCSV() {
-    const rows = ["#,n,x,y", ...solutions.map((s,i) => `${i+1},${s.n},${s.x},${s.y}`)];
+    const meta = searchMetaRef.current;
+    const domains: VariableDomains | undefined = meta.mode === "gen" ? meta.genDomains : undefined;
+    const domainHeader = domains ? ",n_domain,x_domain,y_domain,coprime_nx" : "";
+    const domainValues = domains ? `,${domains.n},${domains.x},${domains.y},${Boolean(meta.genCoprimeNX)}` : "";
+    const rows = ["#,n,x,y" + domainHeader, ...solutions.map((s,i) => `${i+1},${s.n},${s.x},${s.y}${domainValues}`)];
     const blob = new Blob([rows.join("\n")], {type:"text/csv"});
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
     a.download = "elliptic_solutions.csv"; a.click();
@@ -1674,6 +1766,14 @@ export default function SolverPage() {
       .replace(/y²/g, "y^2");
     const year = new Date().getFullYear();
     const date = new Date().toLocaleDateString("en-GB", {day:"2-digit", month:"long", year:"numeric"});
+    const title = meta.mode === "gen" ? "Diophantine Solutions" : "Integer Points on Elliptic Curve";
+    const domainTex: Record<VariableDomain, string> = {
+      integer: "\\mathbb{Z}", rational: "\\mathbb{Q} \\setminus \\mathbb{Z}", all: "\\mathbb{Q}",
+    };
+    const domainRows = meta.mode === "gen" && meta.genDomains
+      ? GENERAL_VARIABLES.map(variable => `  $${variable}$ domain & $${domainTex[meta.genDomains[variable] as VariableDomain]}$ \\\\`).join("\n")
+        + (meta.genCoprimeNX ? "\n  Coprimality & $\\gcd(n,x)=1$ \\\\" : "")
+      : "";
 
     // Table rows grouped by n
     const tableRows = filteredSols.map((s, i) =>
@@ -1687,7 +1787,7 @@ export default function SolverPage() {
 \\usepackage{longtable}
 \\usepackage{hyperref}
 
-\\title{Integer Points on Elliptic Curve\\\\
+\\title{${title}\\\\
   \\large $${eqTex}$}
 \\author{Diophantix}
 \\date{${date}}
@@ -1706,7 +1806,8 @@ export default function SolverPage() {
   Parameter & Value \\\\
   \\midrule
   $n$ range & $[${meta.nMin ?? "?"},\\;${meta.nMax ?? "?"}]$ \\\\
-  $x$ range & $[${meta.xMin ?? "?"},\\;${meta.xMax ?? "?"}]$ \\\\
+  $x$ range & $[${(meta.mode === "gen" ? meta.genXMin : meta.xMin) ?? "?"},\\;${(meta.mode === "gen" ? meta.genXMax : meta.xMax) ?? "?"}]$ \\\\
+${domainRows}
   Total solutions found & ${filteredSols.length} \\\\
   \\bottomrule
 \\end{tabular}
@@ -1741,6 +1842,12 @@ ${tableRows}
       const meta    = searchMetaRef.current;
       const eq      = meta.equation || `y² = ${expr.trim()}`;
       const date    = new Date().toLocaleDateString("en-GB", {day:"2-digit", month:"long", year:"numeric"});
+      const title = meta.mode === "gen" ? "Diophantine Solutions" : "Integer Points on Elliptic Curve";
+      const domainRows = meta.mode === "gen" && meta.genDomains
+        ? GENERAL_VARIABLES.map(variable => `<tr><td>${variable} domain</td><td>${escHtml(DOMAIN_LABELS[meta.genDomains[variable] as VariableDomain])}</td></tr>`).join("\n")
+          + `<tr><td>Coprimality</td><td>${meta.genCoprimeNX ? "gcd(n, x) = 1" : "Not required"}</td></tr>`
+          + `<tr><td>Search scope</td><td>${escHtml(searchScope || "Integer intervals as configured.")}</td></tr>`
+        : "";
 
       // Guard against tainted-canvas SecurityError
       let graphImg: string | null = null;
@@ -1764,7 +1871,7 @@ ${tableRows}
 <html lang="en">
 <head>
   <meta charset="UTF-8"/>
-  <title>Elliptic Curve Solutions</title>
+  <title>${title}</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; font-size: 11pt; color: #000; padding: 2cm; }
@@ -1786,7 +1893,7 @@ ${tableRows}
   </style>
 </head>
 <body>
-  <h1>Integer Points on Elliptic Curve</h1>
+  <h1>${title}</h1>
   <p class="meta">Generated by <strong>Diophantix</strong> &mdash; ${date}</p>
 
   <h2>Curve</h2>
@@ -1795,7 +1902,8 @@ ${tableRows}
   <h2>Search Parameters</h2>
   <table class="params">
     <tr><td>n range</td><td>[${escHtml(String(meta.nMin ?? "?"))}, ${escHtml(String(meta.nMax ?? "?"))}]</td></tr>
-    <tr><td>x range</td><td>[${escHtml(String(meta.xMin ?? "?"))}, ${escHtml(String(meta.xMax ?? "?"))}]</td></tr>
+    <tr><td>x range</td><td>[${escHtml(String((meta.mode === "gen" ? meta.genXMin : meta.xMin) ?? "?"))}, ${escHtml(String((meta.mode === "gen" ? meta.genXMax : meta.xMax) ?? "?"))}]</td></tr>
+    ${domainRows}
     <tr><td>Solutions found</td><td>${sols.length}</td></tr>
   </table>
 
@@ -1833,7 +1941,9 @@ ${tableRows}
   }
 
   function shareURL() {
-    const p = new URLSearchParams({ expr: expr.trim(), n_min: nMin, n_max: nMax, n_denom: nDenom, x_min: xMin, x_max: xMax });
+    const p = solverMode === "gen"
+      ? new URLSearchParams(buildDiophURL().split("?")[1])
+      : new URLSearchParams({ expr: expr.trim(), n_min: nMin, n_max: nMax, n_denom: nDenom, x_min: xMin, x_max: xMax });
     const url = window.location.origin + "/app?" + p.toString();
     navigator.clipboard.writeText(url).then(() => showToast("URL copied to clipboard!")).catch(() => showToast("Copy failed"));
   }
@@ -2088,6 +2198,11 @@ ${tableRows}
                   <div className="history-item-meta">
                     n: [{h.nMin}, {h.nMax}] · {h.solCount} {h.solCount!==1?t("sol-plural"):t("sol-singular")} · {new Date(h.timestamp).toLocaleDateString()}
                   </div>
+                  {h.mode === "gen" && h.genDomains && (
+                    <div className="history-item-meta">
+                      {domainSummary(h.genDomains)}{h.genCoprimeNX ? "; gcd(n, x) = 1" : ""}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -2236,30 +2351,43 @@ ${tableRows}
                 <p className="hint">{t("hint-gen")}</p>
               </div>
               <div className="param-section exact-domain-control">
-                <label className="param-label">Point domain and engine</label>
-                <div className="exact-domain-tabs" role="group" aria-label="General equation point domain">
-                  {([
-                    ["integer", "ℤ fast"],
-                    ["rational", "ℚ non-integer"],
-                    ["all", "ℤ + ℚ exact"],
-                  ] as const).map(([value, label]) => (
-                    <button
-                      key={value}
-                      type="button"
-                      className={"exact-domain-tab" + (genPointType === value ? " active" : "")}
-                      aria-pressed={genPointType === value}
-                      onClick={() => {
-                        setGenPointType(value);
-                        setPointFilter(value === "all" ? "all" : value);
-                      }}
-                    >
-                      {label}
-                    </button>
+                <div className="param-label" id="general-domains-label">Choose a domain for each variable</div>
+                <div className="variable-domain-fields" role="group" aria-labelledby="general-domains-label" aria-describedby="general-domains-hint">
+                  {GENERAL_VARIABLES.map(variable => (
+                    <div className="variable-domain-field" key={variable}>
+                      <label className="param-label" htmlFor={`gen-${variable}-domain`}>{variable} domain</label>
+                      <select
+                        id={`gen-${variable}-domain`}
+                        className="mode-select"
+                        value={genDomains[variable]}
+                        onChange={event => changeGeneralDomain(variable, event.target.value as VariableDomain)}
+                      >
+                        {(["integer", "rational", "all"] as const).map(domain => (
+                          <option key={domain} value={domain}>{DOMAIN_LABELS[domain]}</option>
+                        ))}
+                      </select>
+                    </div>
                   ))}
                 </div>
+                <p className="hint" id="general-domains-hint">
+                  Each returned coordinate must match its domain. Non-integer rationals have a reduced denominator greater than 1. A variable absent from the equation is represented by one admissible value.
+                </p>
+                <label className="chk-label exact-coprime-control">
+                  <input
+                    type="checkbox"
+                    checked={genCoprimeNX && genCanRequireCoprime}
+                    disabled={!genCanRequireCoprime}
+                    onChange={event => setGenCoprimeNX(event.target.checked)}
+                    aria-describedby={genCanRequireCoprime ? undefined : "general-coprime-hint"}
+                  />
+                  <span>Require gcd(n, x) = 1</span>
+                </label>
+                {!genCanRequireCoprime && (
+                  <p className="hint" id="general-coprime-hint">Choose integers for n and x to require coprimality.</p>
+                )}
                 {genPointType === "integer" ? (
                   <p className="hint">
-                    Fast integer engine: vectorised enumeration plus exact arbitrary-precision verification.
+                    All coordinates are integers. The fast integer search uses the configured integer intervals.
                   </p>
                 ) : (
                   <>
@@ -2313,15 +2441,16 @@ ${tableRows}
                     <label className="chk-label exact-y-priority">
                       <input
                         type="checkbox"
-                        checked={genPreferIntegerY}
+                        checked={genPreferIntegerY && genDomains.y !== "rational"}
+                        disabled={genDomains.y === "rational"}
                         onChange={event => setGenPreferIntegerY(event.target.checked)}
                       />
                       <span>Search integral y values first</span>
                     </label>
                     <p className="hint exact-rational-hint">
                       {genProjectionMode === "all"
-                        ? "Runs exact x, n, and y projections in turn. Each projection bounds two coordinates by H and solves the third with no magnitude bound, so any one coordinate may be enormous. Rational denominators are cleared exactly and poles are rejected."
-                        : "Enumerates reduced fractions p/q with max(|p|, q) ≤ H for two coordinates, then solves the lowest-degree third coordinate exactly over ℚ with no magnitude bound."}
+                        ? "Solves each active variable in turn. Scanned integer coordinates use every integer in their interval; scanned fractions also satisfy max(|p|, q) ≤ H. The solved coordinate has no magnitude bound and must match its selected domain."
+                        : "Scans the other coordinates, then solves one variable exactly with no magnitude bound. Scanned integers use their full intervals; scanned fractions also satisfy max(|p|, q) ≤ H. All returned coordinates obey their selected domains."}
                     </p>
                   </>
                 )}
@@ -2330,9 +2459,6 @@ ${tableRows}
                 <div className="range-group">
                   <div className="range-field"><label className="param-label">{t("label-n-min")}</label><input className="num-input" type="text" value={nMin} onChange={e => setNMin(e.target.value)} /></div>
                   <div className="range-field"><label className="param-label">{t("label-n-max")}</label><input className="num-input" type="text" value={nMax} onChange={e => setNMax(e.target.value)} /></div>
-                  {genPointType === "integer" && (
-                    <div className="range-field"><label className="param-label">{t("label-n-denom")}</label><input className="num-input" type="number" value={nDenom} min={1} onChange={e => setNDenom(e.target.value)} /></div>
-                  )}
                 </div>
               </div>
               <div className="param-section">
@@ -2841,10 +2967,13 @@ ${tableRows}
               </div>
 
               {/* ── Infeasibility proof ── */}
-              {proofState === "idle" && (
+              {proofState === "idle" && (solverMode !== "gen" || genPointType === "integer") && (
                 <button className="proof-trigger-btn" type="button" onClick={attemptProof}>
                   Attempt rigorous proof of infeasibility →
                 </button>
+              )}
+              {solverMode === "gen" && genPointType !== "integer" && (
+                <p className="hint">Congruence proofs are available when all variables are restricted to integers.</p>
               )}
               {proofState === "loading" && (
                 <div className="proof-loading">
