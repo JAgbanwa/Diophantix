@@ -2296,8 +2296,9 @@ def api_diophantine():  # noqa: C901
             if exclusions:
                 scope += f" Configured exclusions remove {', '.join(exclusions)}."
             scope += (
-                " Identically-zero fibers are reported as infinite families "
-                "with a representative witness."
+                " Identically-zero fibers are reported with an admissible "
+                "representative witness; free coordinates still obey the "
+                "selected domains and constraints."
             )
             candidate_count = sum(plan.candidate_count for plan in plans)
             if normalized_square_plan is not None:

@@ -154,6 +154,10 @@ General example or shared link lets the user review the settings before
 running it. A variable absent from the equation is represented by one
 admissible value, subject to the same domain and coprimality conditions.
 
+Deploy the frontend and backend changes together. The main app requires the
+solver's start event to confirm the requested domains and coprimality before
+accepting results, so an older backend cannot silently ignore the selections.
+
 ### Search engines and finite scope
 
 The general three-variable solver uses complementary engines:

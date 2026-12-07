@@ -939,10 +939,26 @@ export default function SolverPage() {
     const url = solverMode === "gen" ? buildDiophURL() : buildSearchURL();
     const es = new EventSource(url);
     evtSourceRef.current = es;
+    let domainsConfirmed = solverMode !== "gen";
+    const rejectUnconfirmedDomains = () => {
+      es.close(); evtSourceRef.current = null;
+      setIsSearching(false);
+      setStatusMsg("The solver service needs an update before it can honor the selected variable domains. Please retry after it is updated.");
+      setStatusCls("status-error");
+    };
 
     es.onmessage = (ev) => {
+      if (evtSourceRef.current !== es) return;
       let msg: any;
       try { msg = JSON.parse(ev.data); } catch { return; }
+      if (solverMode === "gen" && msg.type === "start") {
+        domainsConfirmed = GENERAL_VARIABLES.every(variable => msg.variable_domains?.[variable] === genDomains[variable])
+          && msg.coprime_nx === Boolean(genCoprimeNX && genCanRequireCoprime);
+        if (!domainsConfirmed) { rejectUnconfirmedDomains(); return; }
+      }
+      if (!domainsConfirmed && (msg.type === "solutions" || msg.type === "done")) {
+        rejectUnconfirmedDomains(); return;
+      }
       switch (msg.type) {
         case "heartbeat": return;
         case "warning": setWarning(msg.message); break;
@@ -2387,7 +2403,7 @@ ${tableRows}
                 )}
                 {genPointType === "integer" ? (
                   <p className="hint">
-                    All coordinates are integers. The fast integer search uses the configured integer intervals.
+                    Scans integer n and x in their intervals. Polynomial roots in y have no magnitude bound; other equations use the y interval.
                   </p>
                 ) : (
                   <>

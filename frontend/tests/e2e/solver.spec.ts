@@ -23,6 +23,8 @@ test("EXACT MAP opens the verified forward and inverse formulas", async ({
         {
           type: "start",
           n_count: 54,
+          variable_domains: { n: "all", x: "all", y: "all" },
+          coprime_nx: false,
           scope: "Recognized eqref{1.71} bounded family scope.",
           curve_classification: {
             equation_kind: "eqref_1_71_elliptic_fibration",
@@ -101,7 +103,7 @@ test("General search sends per-variable domains and preserves them in history an
     if (url.pathname === "/api/diophantine") {
       searches.push(url.searchParams);
       const events = [
-        { type: "start", n_count: 1, scope: "n and x are integers; y is a rational non-integer; gcd(n,x)=1." },
+        { type: "start", n_count: 1, scope: "n and x are integers; y is a rational non-integer; gcd(n,x)=1.", variable_domains: { n: "integer", x: "integer", y: "rational" }, coprime_nx: true },
         { type: "solutions", data: [{ n: "13", x: "-144", y: "695/756", exact: true }] },
         { type: "done", complete: true, total_solutions: 1 },
       ];
@@ -181,7 +183,10 @@ test("General domains restore from a shared URL and select the integer engine", 
       await route.fulfill({
         status: 200,
         contentType: "text/event-stream",
-        body: 'data: {"type":"done","complete":true,"total_solutions":0}\n\n',
+        body: [
+          { type: "start", n_count: 1, variable_domains: { n: "integer", x: "integer", y: "integer" }, coprime_nx: true },
+          { type: "done", complete: true, total_solutions: 0 },
+        ].map(event => `data: ${JSON.stringify(event)}\n\n`).join(""),
       });
       return;
     }
@@ -203,4 +208,28 @@ test("General domains restore from a shared URL and select the integer engine", 
   await page.getByLabel("y domain", { exact: true }).selectOption("rational");
   await expect(proofButton).toBeHidden();
   await expect(page.getByText("Congruence proofs are available when all variables are restricted to integers.")).toBeVisible();
+});
+
+test("General search rejects a solver that does not confirm the requested domains", async ({ page }) => {
+  await page.route("**/api/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/diophantine") {
+      const events = [
+        { type: "start", n_count: 1 },
+        { type: "solutions", data: [{ n: "1/2", x: "2/3", y: "5/7" }] },
+        { type: "done", complete: true, total_solutions: 1 },
+      ];
+      await route.fulfill({ status: 200, contentType: "text/event-stream", body: events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("") });
+      return;
+    }
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: false }) });
+  });
+  await page.goto("/app");
+  await page.getByRole("button", { name: "General Diophantine" }).click();
+  await page.getByLabel("n domain", { exact: true }).selectOption("integer");
+  await page.getByLabel("x domain", { exact: true }).selectOption("integer");
+  await page.getByLabel("y domain", { exact: true }).selectOption("rational");
+  await page.getByRole("button", { name: /Run Search/ }).click();
+  await expect(page.getByText("The solver service needs an update before it can honor the selected variable domains. Please retry after it is updated.")).toBeVisible();
+  await expect(page.getByRole("cell", { name: "5/7", exact: true })).toBeHidden();
+  await expect(page.getByRole("button", { name: /Run Search/ })).toBeEnabled();
 });
