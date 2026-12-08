@@ -461,12 +461,23 @@
             <span>Require gcd(n, x) = 1</span>
           </label>
           <p class="hint" id="gen-coprime-help">Available when n and x are both set to integers only.</p>
+          <label class="param-label" for="gen-search-scope">Search mode</label>
+          <select id="gen-search-scope" class="mode-select">
+            <option value="bounded">Complete range search</option>
+            <option value="discovery">Discovery search</option>
+          </select>
+          <p class="hint" id="gen-bounded-help">Every returned value stays inside its inclusive n, x and y interval. Integer scans cover the full intervals. Solved roots have no H cap. Requires a polynomial or rational-polynomial equation.</p>
           <div id="gen-rational-settings" hidden>
             <label class="param-label" for="gen-rational-height">Rational height H</label>
             <input id="gen-rational-height" class="num-input" type="number" min="1" max="250" step="1" value="12" required />
-            <p class="hint">Scanned integer variables cover their full chosen intervals. Scanned fractions p/q satisfy max(|p|, q) &#x2264; H. One coordinate is solved exactly with no magnitude bound, while respecting its selected number domain. Fractional searches require a polynomial or rational-polynomial equation.</p>
+            <p class="hint">Scanned fractions p/q satisfy max(|p|, q) &#x2264; H. A completed search with this restriction covers a finite scope, not every rational point in the box.</p>
           </div>
-          <p class="hint" id="gen-integer-engine-help">Integer search uses the configured n and x intervals; polynomial roots in y are solved without a y bound. Other equations use the configured y interval.</p>
+          <div id="gen-result-cap-section">
+            <label class="param-label" for="gen-solution-limit">Result cap</label>
+            <input id="gen-solution-limit" class="num-input" type="number" min="1" max="10000" step="1" value="2000" required />
+          </div>
+          <p class="hint" id="gen-discovery-help" hidden>Discovery solves one coordinate exactly with no magnitude bound. Other coordinates use their intervals and selected number domains. Fractional searches require a polynomial or rational-polynomial equation.</p>
+          <p class="hint" id="gen-integer-engine-help" hidden>Integer discovery uses the configured n and x intervals; polynomial roots in y are solved without a y bound. Other equations use the configured y interval.</p>
         </fieldset>
         <!-- x range for general mode -->
         <div class="range-group" style="margin-top:10px">
@@ -479,7 +490,7 @@
             <input id="gen-x-max" class="num-input" type="number" value="50" />
           </div>
         </div>
-        <!-- y range — used only for non-polynomial-in-y (brute-force 3D) equations -->
+        <!-- All y bounds apply in complete range search. -->
         <div id="gen-y-range-section">
         <div class="range-group" style="margin-top:6px">
           <div class="range-field">
@@ -488,8 +499,8 @@
               <span class="tooltip-wrap">
                 <span class="tooltip-icon">?</span>
                 <span class="tooltip-text">
-                  Applies when y is a scanned coordinate. When y is solved
-                  by exact root-finding, its magnitude is unbounded.
+                  Complete range search includes both y endpoints, even for
+                  solved roots. Discovery search may solve y outside this interval.
                 </span>
               </span>
             </label>
@@ -557,6 +568,7 @@
 
       <!-- Warning banner (shown for large searches) -->
       <div id="search-warning" class="warning-banner" style="display:none"></div>
+      <div id="general-search-scope" class="general-scope-banner" hidden></div>
 
       <!-- Status / summary -->
       <div id="status-area" class="status-idle" data-i18n="status-idle">

@@ -136,8 +136,11 @@ y^2 = 1 + (36*n^3 + 54*n^2 + 27*n - 58)/(x*(6*n+3+x)^2)
 
 Choose integers for `n` and `x`, rational non-integers for `y`, and enable
 **Require gcd(n, x) = 1**. The coprimality control is available when both `n`
-and `x` are integers. An adaptive search with `n` fixed to 13, `x` fixed to
--144, and H = 12 returns `y = -695/756` and `y = 695/756`. Both signs satisfy
+and `x` are integers. A **Complete range search** with `n` in `[0, 15]`, `x`
+in `[-150, 20]`, and `y` in `[-1, 1]` returns exactly `y = -695/756` and
+`y = 695/756`, both at `n = 13, x = -144`. This works even at H = 1: the
+solver finds every rational `y` root directly, so H does not limit its
+numerator or denominator. Both signs satisfy
 the original equation exactly. The denominator poles `x = 0` and
 `6*n + 3 + x = 0` are excluded.
 
@@ -149,18 +152,84 @@ omitted coordinate domains default to `all`, and the old tuple-wide
 with no coordinate-domain parameters retain the legacy behavior. Invalid
 domains or incompatible coprimality choices return a structured error.
 
-History, shared links, and exported reports retain the selections. Loading a
-General example or shared link lets the user review the settings before
-running it. A variable absent from the equation is represented by one
-admissible value, subject to the same domain and coprimality conditions.
+History, shared links, and exported reports retain the selections and search
+coverage. Loading a General example or shared link lets the user review the
+settings before running it.
 
 Deploy the frontend and backend changes together. The main app requires the
-solver's start event to confirm the requested domains and coprimality before
-accepting results, so an older backend cannot silently ignore the selections.
+solver's start event to confirm the requested domains, coprimality, and bounded
+search mode before accepting results, so an older backend cannot silently
+ignore the selections or the coordinate bounds.
 
-### Search engines and finite scope
+### Complete range search (default)
 
-The general three-variable solver uses complementary engines:
+This mode accepts polynomial and rational-polynomial equations with rational
+coefficients. The API selects it with `search_scope=bounded` and explicit
+variable domains. All three entered value intervals are inclusive and apply
+to every returned point, including the coordinate solved by exact root finding.
+
+For `n,x` integer and `y` rational, the engine enumerates **every integer n/x
+pair in the chosen intervals** and finds every rational y root exactly. There
+is no floating-point root approximation and no H restriction on n, x, or a
+finite y root. If another coordinate is the only one that permits fractions,
+the adaptive plan solves that coordinate instead. For each tested pair, finite
+rational roots are complete, including roots with numerators or denominators
+much larger than H. A completed search with no free rational fibers therefore
+returns the whole solution set inside the entered box and selected domains.
+
+Large ranges are lazy and searched in expanding shells: small absolute integer
+values on **all** axes are visited first. Widening symmetric intervals does not
+move the search to an enormous negative starting row or leave one coordinate
+waiting for an entire inner interval to finish. For example, the pair
+`n=13, x=-144` is reached within the first 83,000 assignments even with both
+integer intervals set to `[-10^13, 10^13]`. This improves discovery order;
+the full box still contains more than `4*10^26` integer pairs.
+
+When two or more coordinates permit rational values, the scanned rational
+coordinates use the displayed projective height bound `max(|p|,q) <= H` for
+reduced `p/q`. A finite value interval alone contains infinitely many rational
+numbers. Increase **H as well as the value intervals** to extend that finite
+scope. Exact finite roots of the solved coordinate remain exempt from H.
+Coordinates absent from the equation are enumerated too: every integer in
+their interval, or every fraction in their interval at height <= H. A solved
+coordinate that becomes free on an identically-zero fiber follows the same
+finite enumeration rule. No representative is silently substituted for the
+promised enumeration.
+
+Every output satisfies the selected domains, exclusions, optional coprimality,
+and the original equation exactly. Original denominator poles are retained
+even through cancellation or nested division. For example, `(x-1)/(x-1)`
+still excludes `x=1`, and `1/(1/x)` still excludes `x=0`. Recognized curve
+families and elliptic seed catalogs do not replace the bounded grid.
+
+The result cap and server time limit can stop large searches. A partial set is
+never labeled complete, including when a root evaluation fails or the browser
+stops the stream. The API reports:
+
+| Field | Meaning |
+| --- | --- |
+| `complete` | The entire advertised finite scope was checked. |
+| `full_box_complete` | The scope finished and no coordinate was restricted by a rational-height cutoff. |
+| `rational_height_variables` | Coordinates whose scanned or free rational values are restricted by H. |
+| `candidate_pairs`, `candidate_pairs_checked` | Total projection assignments and fully checked assignments, including any absent coordinates. |
+| `candidate_pairs_exact`, `candidate_pairs_checked_exact` | The same counts as decimal strings, preserving exact integers beyond JavaScript's safe numeric range. |
+| `stop_reason` | `time_limit`, `solution_limit`, or `search_error` when a run stops early. |
+
+For the mixed-domain example above, a completed run has `complete=true`,
+`full_box_complete=true`, and `rational_height_variables=[]`. Bounds can be
+widened to include any desired finite n/x coordinates; a full result set still
+requires the advertised scope to finish without reaching the cap or timeout.
+Completion of a finite box is not a claim that all solutions in unbounded
+integer or rational space have been found.
+
+### Discovery engines and finite scope
+
+Select **Discovery search** to retain the complementary projection and curve
+engines below. API requests with `search_scope=discovery`, or without
+`search_scope`, retain this behavior. Discovery mode can solve a coordinate
+outside its displayed interval and reports the scope of its particular engine.
+Absent variables and identically-zero fibers use admissible representatives
+in this mode.
 
 - **Integer search** retains the vectorised engine when all three domains are integers.
 - **Exact mixed/rational search** scans two coordinates in their selected domains, chooses a third coordinate, and finds its rational roots exactly. A scanned integer coordinate covers every integer in its configured interval, independently of H. A scanned rational coordinate uses reduced fractions `p/q` in its interval with projective height `max(|p|, q) ≤ H`; non-integer selections exclude denominator 1. Roots must satisfy the solved coordinate's domain too.

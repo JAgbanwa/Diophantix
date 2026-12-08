@@ -249,6 +249,7 @@ function computeArithObs(solutions: Solution[], expr: string, isEllipticMode: bo
 }
 type VariableDomain = "integer" | "rational" | "all";
 type VariableDomains = Record<"n" | "x" | "y", VariableDomain>;
+type GeneralSearchScope = "bounded" | "discovery";
 const GENERAL_VARIABLES = ["n", "x", "y"] as const;
 const DOMAIN_LABELS: Record<VariableDomain, string> = {
   integer: "Integers (ℤ)",
@@ -265,6 +266,11 @@ function domainSummary(domains: VariableDomains): string {
   return GENERAL_VARIABLES.map(variable => `${variable}: ${DOMAIN_LABELS[domains[variable]]}`).join("; ");
 }
 
+function generalCompletionLabel(meta: { searchComplete?: boolean; fullBoxComplete?: boolean }): string {
+  if (!meta.searchComplete) return "Partial results";
+  return meta.fullBoxComplete ? "Range search complete" : "Finite search scope complete";
+}
+
 interface HistoryItem {
   id: string; equation: string; nMin: string; nMax: string; nDenom: string;
   xMode: string; xMin: string; xMax: string; pinned: boolean;
@@ -277,6 +283,14 @@ interface HistoryItem {
   genDomains?: VariableDomains;
   genCoprimeNX?: boolean;
   genVarMode?: "2var" | "3var";
+  genSearchScope?: GeneralSearchScope;
+  searchComplete?: boolean;
+  fullBoxComplete?: boolean;
+  stopReason?: string;
+  scope?: string;
+  rationalHeightVariables?: string[];
+  assignmentsChecked?: number | string;
+  candidatePairs?: number | string;
   genRationalHeight?: string; genSolutionLimit?: string;
   genProjectionMode?: "adaptive" | "all";
   genPreferIntegerY?: boolean;
@@ -441,6 +455,7 @@ export default function SolverPage() {
   const genCanRequireCoprime = genDomains.n === "integer" && genDomains.x === "integer";
   const [genRationalHeight, setGenRationalHeight] = useState("12");
   const [genSolutionLimit, setGenSolutionLimit] = useState("2000");
+  const [genSearchScope, setGenSearchScope] = useState<GeneralSearchScope>("bounded");
   const [genProjectionMode, setGenProjectionMode] = useState<"adaptive"|"all">("all");
   const [genPreferIntegerY, setGenPreferIntegerY] = useState(true);
   const [deepEngine, setDeepEngine] = useState<"off"|"native"|"auto"|"sage">("auto");
@@ -465,6 +480,7 @@ export default function SolverPage() {
   const [showEmpty, setShowEmpty]     = useState(false);
   const [warning, setWarning]         = useState("");
   const [searchScope, setSearchScope] = useState("");
+  const [completionSummary, setCompletionSummary] = useState("");
   const [nSummary, setNSummary]       = useState<string[]>([]);
   const [nTested, setNTested]         = useState(0);
   const [pointFilter, setPointFilter] = useState<"all"|"integer"|"rational">("all");
@@ -602,6 +618,7 @@ export default function SolverPage() {
       if (p.get("y_max")) setGenYMax(p.get("y_max")!);
       if (p.get("rational_height")) setGenRationalHeight(p.get("rational_height")!);
       if (p.get("solution_limit")) setGenSolutionLimit(p.get("solution_limit")!);
+      setGenSearchScope(p.get("search_scope") === "discovery" ? "discovery" : "bounded");
       if (p.has("projection_mode")) setGenProjectionMode(p.get("projection_mode") === "all" ? "all" : "adaptive");
       if (p.has("prefer_integer_y")) setGenPreferIntegerY(p.get("prefer_integer_y") !== "0");
       const sharedEngine = p.get("deep_engine");
@@ -842,9 +859,10 @@ export default function SolverPage() {
       y_domain: genDomains.y,
       rational_height: genRationalHeight,
       solution_limit: genSolutionLimit,
-      projection_mode: genProjectionMode,
+      search_scope: genSearchScope,
+      projection_mode: genSearchScope === "bounded" ? "adaptive" : genProjectionMode,
       prefer_integer_y: genPreferIntegerY && genDomains.y !== "rational" ? "1" : "0",
-      deep_engine: deepEngine,
+      deep_engine: genSearchScope === "bounded" ? "off" : deepEngine,
       descent_depth: descentDepth,
       proof_certificate: proofCertificate ? "1" : "0",
       three_descent: threeDescent ? "1" : "0",
@@ -867,9 +885,18 @@ export default function SolverPage() {
   /* ── Stop search ─────────────────────────────────────────────────────── */
   const stopSearch = useCallback(() => {
     if (evtSourceRef.current) { evtSourceRef.current.close(); evtSourceRef.current = null; }
+    if (searchMetaRef.current.mode === "gen") {
+      searchMetaRef.current.searchComplete = false;
+      searchMetaRef.current.fullBoxComplete = false;
+      searchMetaRef.current.stopReason = "user_stop";
+      setCompletionSummary("Partial results");
+      setStatusMsg("Partial results — search stopped by user.");
+      setStatusCls("status-warn");
+    } else {
+      setStatusMsg(t("status-stopped")); setStatusCls("status-idle");
+      setProgress(0);
+    }
     setIsSearching(false);
-    setStatusMsg(t("status-stopped")); setStatusCls("status-idle");
-    setProgress(0);
   }, []);
 
   /* ── Infeasibility proof ────────────────────────────────────────── */
@@ -903,6 +930,7 @@ export default function SolverPage() {
     setProofState("idle"); setProofData(null);
     setProgress(0); setProgressMsg(""); setWarning("");
     setSearchScope("");
+    setCompletionSummary("");
     setCurveClassification(null);
     setShowExactMap(false);
     setSolverCertificates([]);
@@ -927,6 +955,7 @@ export default function SolverPage() {
       genEq: genEq.trim(), genXMin, genXMax, genYMin, genYMax,
       genPointType, genRationalHeight, genSolutionLimit,
       genDomains: { ...genDomains }, genCoprimeNX, genVarMode,
+      genSearchScope, searchComplete: false, fullBoxComplete: false,
       genProjectionMode, genPreferIntegerY,
       deepEngine, descentDepth, proofCertificate, threeDescent,
       skipZeroN, skipZeroX, startedAt: Date.now(),
@@ -943,7 +972,7 @@ export default function SolverPage() {
     const rejectUnconfirmedDomains = () => {
       es.close(); evtSourceRef.current = null;
       setIsSearching(false);
-      setStatusMsg("The solver service needs an update before it can honor the selected variable domains. Please retry after it is updated.");
+      setStatusMsg("The solver service needs an update before it can honor the selected domains and search mode. Please retry after it is updated.");
       setStatusCls("status-error");
     };
 
@@ -953,7 +982,8 @@ export default function SolverPage() {
       try { msg = JSON.parse(ev.data); } catch { return; }
       if (solverMode === "gen" && msg.type === "start") {
         domainsConfirmed = GENERAL_VARIABLES.every(variable => msg.variable_domains?.[variable] === genDomains[variable])
-          && msg.coprime_nx === Boolean(genCoprimeNX && genCanRequireCoprime);
+          && msg.coprime_nx === Boolean(genCoprimeNX && genCanRequireCoprime)
+          && (genSearchScope !== "bounded" || msg.search_scope === "bounded");
         if (!domainsConfirmed) { rejectUnconfirmedDomains(); return; }
       }
       if (!domainsConfirmed && (msg.type === "solutions" || msg.type === "done")) {
@@ -965,6 +995,9 @@ export default function SolverPage() {
         case "start":
           nTotalRef.current = msg.n_count;
           if (msg.scope) setSearchScope(msg.scope);
+          searchMetaRef.current.scope = msg.scope || "";
+          searchMetaRef.current.candidatePairs = msg.candidate_pairs_exact ?? msg.candidate_pairs ?? msg.total_evals;
+          searchMetaRef.current.rationalHeightVariables = msg.rational_height_variables || [];
           if (msg.curve_classification) {
             setCurveClassification(msg.curve_classification);
             setShowExactMap(false);
@@ -990,14 +1023,17 @@ export default function SolverPage() {
           }
           break;
         }
-        case "progress":
-          setProgress(msg.pct);
+        case "progress": {
+          const pct = solverMode === "gen" ? Math.min(msg.pct, 99.9) : msg.pct;
+          const checked = msg.candidate_pairs_checked_exact ?? msg.assignments_checked_exact ?? msg.candidate_pairs_checked ?? msg.assignments_checked;
+          setProgress(pct);
           setProgressMsg(
-            msg.assignments_checked
-              ? `${msg.pct}%  |  ${msg.assignments_checked.toLocaleString()} exact assignments${msg.projection ? `  |  solve ${msg.projection}` : ""}  |  ${msg.solutions} solutions`
-              : `${msg.pct}%  |  n = ${msg.n}  |  ${msg.solutions}`
+            checked != null
+              ? `${pct}%  |  ${checked.toLocaleString()} exact assignments${msg.projection ? `  |  solve ${msg.projection}` : ""}  |  ${msg.solutions} solutions`
+              : `${pct}%  |  n = ${msg.n}  |  ${msg.solutions}`
           );
           break;
+        }
         case "solutions":
           if (!msg.data?.length) break;
           setShowTable(true);
@@ -1007,29 +1043,50 @@ export default function SolverPage() {
         case "curve_info":
           setCurveInfoRows(prev => [...prev, msg]);
           break;
-        case "done":
+        case "done": {
           es.close(); evtSourceRef.current = null;
           setIsSearching(false);
-          if (msg.complete !== false) setProgress(100);
+          const complete = solverMode === "gen" ? msg.complete === true : msg.complete !== false && !msg.timed_out;
+          const meta = searchMetaRef.current;
+          meta.searchComplete = complete;
+          meta.fullBoxComplete = complete && genSearchScope === "bounded" && msg.full_box_complete === true;
+          meta.stopReason = msg.stop_reason || (msg.timed_out ? "time_limit" : undefined);
+          meta.scope = msg.scope || meta.scope;
+          meta.rationalHeightVariables = msg.rational_height_variables || meta.rationalHeightVariables;
+          meta.assignmentsChecked = msg.candidate_pairs_checked_exact ?? msg.assignments_checked_exact ?? msg.candidate_pairs_checked ?? msg.assignments_checked;
+          meta.candidatePairs = msg.candidate_pairs_exact ?? msg.candidate_pairs ?? meta.candidatePairs;
+          if (complete) setProgress(100);
           if (msg.scope) setSearchScope(msg.scope);
-          if (msg.complete === false) {
-            const reason = msg.stop_reason === "solution_limit"
-              ? "The result cap was reached. Raise the cap to continue this bounded search."
-              : "The server time limit was reached before the displayed exact scope was exhausted.";
-            setWarning(reason);
+          if (!complete) {
+            const reason = msg.stop_reason === "search_error"
+              ? "The solver stopped because of an error. The results are partial."
+              : msg.stop_reason === "solution_limit"
+              ? "The result cap was reached. Raise the cap and rerun to cover more of this search scope."
+              : msg.stop_reason === "time_limit" || msg.timed_out
+                ? "The server time limit was reached. Narrow the intervals to complete a smaller search."
+                : "The service did not confirm that the stated search scope was completed.";
+            setWarning(previous => msg.stop_reason === "search_error" && previous ? `${reason} ${previous}` : reason);
           }
-          if (msg.n_with_solutions) { setNSummary(msg.n_with_solutions); setNTested(nTotalRef.current); }
-          if (allSolsRef.current.length === 0) {
-            if (msg.complete === false) {
+          if (solverMode === "gen") {
+            setNSummary([...new Set(allSolsRef.current.map(solution => String(solution.n)))]);
+          } else if (msg.n_with_solutions) {
+            setNSummary(msg.n_with_solutions); setNTested(nTotalRef.current);
+          }
+          if (solverMode === "gen") {
+            const label = generalCompletionLabel(meta);
+            const count = allSolsRef.current.length;
+            setCompletionSummary(label);
+            setStatusMsg(`${label} — ${count} solution${count === 1 ? "" : "s"} found.`);
+            setStatusCls(complete ? "status-done" : "status-warn");
+            setProgressMsg(`${label} — ${count} solution${count === 1 ? "" : "s"}.`);
+            if (complete && count === 0) setShowEmpty(true);
+          } else if (allSolsRef.current.length === 0) {
+            if (!complete) {
               setStatusMsg("Search stopped before the exact scope was exhausted.");
               setStatusCls("status-warn");
             } else {
               setShowEmpty(true);
-              setStatusMsg(
-                solverMode === "gen" && genPointType !== "integer"
-                  ? "Search complete — no rational solutions found in the exact scope."
-                  : t("status-no-results"),
-              );
+              setStatusMsg(t("status-no-results"));
               setStatusCls("status-done");
             }
           } else {
@@ -1042,6 +1099,7 @@ export default function SolverPage() {
           saveToHistory(allSolsRef.current.length);
           setTimeout(() => loadPlot(), 80);
           break;
+        }
         case "error":
           es.close(); evtSourceRef.current = null;
           setIsSearching(false);
@@ -1067,6 +1125,7 @@ export default function SolverPage() {
       xStartExpr, xEndExpr, xStepExpr, skipZeroN, skipZeroX,
       genEq, genXMin, genXMax, genYMin, genYMax,
       genPointType, genRationalHeight, genSolutionLimit,
+      genSearchScope,
       genDomains, genCoprimeNX, genCanRequireCoprime,
       genProjectionMode, genPreferIntegerY, deepEngine, descentDepth,
       proofCertificate, threeDescent]);
@@ -1090,6 +1149,14 @@ export default function SolverPage() {
       genDomains: meta.genDomains,
       genCoprimeNX: meta.genCoprimeNX,
       genVarMode: meta.genVarMode,
+      genSearchScope: meta.genSearchScope,
+      searchComplete: meta.searchComplete,
+      fullBoxComplete: meta.fullBoxComplete,
+      stopReason: meta.stopReason,
+      scope: meta.scope,
+      rationalHeightVariables: meta.rationalHeightVariables,
+      assignmentsChecked: meta.assignmentsChecked,
+      candidatePairs: meta.candidatePairs,
       genRationalHeight: meta.genRationalHeight,
       genSolutionLimit: meta.genSolutionLimit,
       genProjectionMode: meta.genProjectionMode,
@@ -1103,6 +1170,7 @@ export default function SolverPage() {
         item.mode === "gen" && (
           JSON.stringify(h.genDomains) !== JSON.stringify(item.genDomains)
           || Boolean(h.genCoprimeNX) !== Boolean(item.genCoprimeNX)
+          || h.genSearchScope !== item.genSearchScope
         )
       )).slice(0, MAX_HISTORY - 1)];
       localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
@@ -1130,6 +1198,7 @@ export default function SolverPage() {
       }
       setGenRationalHeight(h.genRationalHeight || "12");
       setGenSolutionLimit(h.genSolutionLimit || "2000");
+      setGenSearchScope(h.genSearchScope || "discovery");
       setGenProjectionMode(h.genProjectionMode || "all");
       setGenPreferIntegerY(h.genPreferIntegerY ?? true);
     } else {
@@ -1744,8 +1813,8 @@ export default function SolverPage() {
   function exportCSV() {
     const meta = searchMetaRef.current;
     const domains: VariableDomains | undefined = meta.mode === "gen" ? meta.genDomains : undefined;
-    const domainHeader = domains ? ",n_domain,x_domain,y_domain,coprime_nx" : "";
-    const domainValues = domains ? `,${domains.n},${domains.x},${domains.y},${Boolean(meta.genCoprimeNX)}` : "";
+    const domainHeader = domains ? ",n_domain,x_domain,y_domain,coprime_nx,search_scope,n_min,n_max,x_min,x_max,y_min,y_max,rational_height,solution_limit,search_complete,full_box_complete,stop_reason,rational_height_variables,assignments_checked,candidate_pairs" : "";
+    const domainValues = domains ? "," + [domains.n, domains.x, domains.y, Boolean(meta.genCoprimeNX), meta.genSearchScope, meta.nMin, meta.nMax, meta.genXMin, meta.genXMax, meta.genYMin, meta.genYMax, meta.genRationalHeight, meta.genSolutionLimit, meta.searchComplete === true, meta.fullBoxComplete === true, meta.stopReason || "", (meta.rationalHeightVariables || []).join(";"), meta.assignmentsChecked ?? "", meta.candidatePairs ?? ""].map(value => `"${String(value ?? "").replace(/"/g, '""')}"`).join(",") : "";
     const rows = ["#,n,x,y" + domainHeader, ...solutions.map((s,i) => `${i+1},${s.n},${s.x},${s.y}${domainValues}`)];
     const blob = new Blob([rows.join("\n")], {type:"text/csv"});
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
@@ -1789,6 +1858,12 @@ export default function SolverPage() {
     const domainRows = meta.mode === "gen" && meta.genDomains
       ? GENERAL_VARIABLES.map(variable => `  $${variable}$ domain & $${domainTex[meta.genDomains[variable] as VariableDomain]}$ \\\\`).join("\n")
         + (meta.genCoprimeNX ? "\n  Coprimality & $\\gcd(n,x)=1$ \\\\" : "")
+        + `\n  Search mode & ${meta.genSearchScope || "discovery"} \\\\`
+        + `\n  Coverage & ${generalCompletionLabel(meta)} \\\\`
+        + `\n  Rational scan height & $H = ${meta.genRationalHeight}$ \\\\`
+        + `\n  Result cap & ${meta.genSolutionLimit} \\\\`
+        + (meta.rationalHeightVariables?.length ? `\n  Height-limited coordinates & ${meta.rationalHeightVariables.join(", ")} \\\\` : "")
+        + `\n  $y$ range & $[${meta.genYMin},\\;${meta.genYMax}]$ \\\\`
       : "";
 
     // Table rows grouped by n
@@ -1862,7 +1937,12 @@ ${tableRows}
       const domainRows = meta.mode === "gen" && meta.genDomains
         ? GENERAL_VARIABLES.map(variable => `<tr><td>${variable} domain</td><td>${escHtml(DOMAIN_LABELS[meta.genDomains[variable] as VariableDomain])}</td></tr>`).join("\n")
           + `<tr><td>Coprimality</td><td>${meta.genCoprimeNX ? "gcd(n, x) = 1" : "Not required"}</td></tr>`
-          + `<tr><td>Search scope</td><td>${escHtml(searchScope || "Integer intervals as configured.")}</td></tr>`
+          + `<tr><td>Search mode</td><td>${meta.genSearchScope === "bounded" ? "Complete range search" : "Discovery search"}</td></tr>`
+          + `<tr><td>y range</td><td>[${escHtml(String(meta.genYMin))}, ${escHtml(String(meta.genYMax))}]</td></tr>`
+          + `<tr><td>Coverage</td><td>${generalCompletionLabel(meta)}${meta.stopReason ? ` (${escHtml(meta.stopReason)})` : ""}</td></tr>`
+          + `<tr><td>Rational scan height</td><td>H = ${escHtml(String(meta.genRationalHeight))}${meta.rationalHeightVariables?.length ? `; applies to ${escHtml(meta.rationalHeightVariables.join(", "))}` : ""}</td></tr>`
+          + `<tr><td>Result cap</td><td>${escHtml(String(meta.genSolutionLimit))}</td></tr>`
+          + `<tr><td>Search scope</td><td>${escHtml(meta.scope || searchScope || "Coverage has not been confirmed.")}</td></tr>`
         : "";
 
       // Guard against tainted-canvas SecurityError
@@ -2219,6 +2299,9 @@ ${tableRows}
                       {domainSummary(h.genDomains)}{h.genCoprimeNX ? "; gcd(n, x) = 1" : ""}
                     </div>
                   )}
+                  {h.mode === "gen" && h.genSearchScope && (
+                    <div className="history-item-meta">{h.genSearchScope === "bounded" ? "Complete range search" : "Discovery search"} · {generalCompletionLabel(h)}</div>
+                  )}
                 </div>
               ))}
             </div>
@@ -2386,7 +2469,8 @@ ${tableRows}
                   ))}
                 </div>
                 <p className="hint" id="general-domains-hint">
-                  Each returned coordinate must match its domain. Non-integer rationals have a reduced denominator greater than 1. A variable absent from the equation is represented by one admissible value.
+                  Each returned coordinate must match its domain. Non-integer rationals have a reduced denominator greater than 1.
+                  {genSearchScope === "discovery" && " A variable absent from the equation is represented by one admissible value."}
                 </p>
                 <label className="chk-label exact-coprime-control">
                   <input
@@ -2401,14 +2485,29 @@ ${tableRows}
                 {!genCanRequireCoprime && (
                   <p className="hint" id="general-coprime-hint">Choose integers for n and x to require coprimality.</p>
                 )}
-                {genPointType === "integer" ? (
+                <label className="param-label" htmlFor="gen-search-scope">Search mode</label>
+                <select
+                  id="gen-search-scope"
+                  className="mode-select"
+                  value={genSearchScope}
+                  onChange={event => setGenSearchScope(event.target.value as GeneralSearchScope)}
+                >
+                  <option value="bounded">Complete range search</option>
+                  <option value="discovery">Discovery search</option>
+                </select>
+                {genSearchScope === "bounded" && (
+                  <p className="hint">
+                    Every returned value stays inside its inclusive n, x and y interval. Integer scans cover the full intervals. Scanned rational coordinates also obey H; solved roots have no H cap. Requires a polynomial or rational-polynomial equation.
+                  </p>
+                )}
+                {genPointType === "integer" && genSearchScope === "discovery" ? (
                   <p className="hint">
                     Scans integer n and x in their intervals. Polynomial roots in y have no magnitude bound; other equations use the y interval.
                   </p>
                 ) : (
                   <>
                     <div className="range-group two-col exact-rational-settings">
-                      <div className="range-field">
+                      {genPointType !== "integer" && <div className="range-field">
                         <label className="param-label" htmlFor="gen-rational-height">Rational height H</label>
                         <input
                           id="gen-rational-height"
@@ -2419,7 +2518,7 @@ ${tableRows}
                           value={genRationalHeight}
                           onChange={event => setGenRationalHeight(event.target.value)}
                         />
-                      </div>
+                      </div>}
                       <div className="range-field">
                         <label className="param-label" htmlFor="gen-solution-limit">Result cap</label>
                         <input
@@ -2433,6 +2532,10 @@ ${tableRows}
                         />
                       </div>
                     </div>
+                    {genSearchScope === "bounded" && genPointType !== "integer" && (
+                      <p className="hint">A completed search covers the displayed finite scope. If any scanned rational coordinate is limited by H, it does not cover every rational point in the box.</p>
+                    )}
+                    {genSearchScope === "discovery" && <>
                     <label className="param-label">Coordinate coverage</label>
                     <div
                       className="exact-domain-tabs exact-projection-tabs"
@@ -2468,33 +2571,34 @@ ${tableRows}
                         ? "Solves each active variable in turn. Scanned integer coordinates use every integer in their interval; scanned fractions also satisfy max(|p|, q) ≤ H. The solved coordinate has no magnitude bound and must match its selected domain."
                         : "Scans the other coordinates, then solves one variable exactly with no magnitude bound. Scanned integers use their full intervals; scanned fractions also satisfy max(|p|, q) ≤ H. All returned coordinates obey their selected domains."}
                     </p>
+                    </>}
                   </>
                 )}
               </div>
               <div className="param-section">
                 <div className="range-group">
-                  <div className="range-field"><label className="param-label">{t("label-n-min")}</label><input className="num-input" type="text" value={nMin} onChange={e => setNMin(e.target.value)} /></div>
-                  <div className="range-field"><label className="param-label">{t("label-n-max")}</label><input className="num-input" type="text" value={nMax} onChange={e => setNMax(e.target.value)} /></div>
+                  <div className="range-field"><label className="param-label" htmlFor="gen-n-min">{t("label-n-min")}</label><input id="gen-n-min" className="num-input" type="text" inputMode="numeric" value={nMin} onChange={e => setNMin(e.target.value)} /></div>
+                  <div className="range-field"><label className="param-label" htmlFor="gen-n-max">{t("label-n-max")}</label><input id="gen-n-max" className="num-input" type="text" inputMode="numeric" value={nMax} onChange={e => setNMax(e.target.value)} /></div>
                 </div>
               </div>
               <div className="param-section">
                 <div className="range-group two-col">
-                  <div className="range-field"><label className="param-label">{t("label-gen-x-min")}</label><input className="num-input" type="number" value={genXMin} onChange={e => setGenXMin(e.target.value)} /></div>
-                  <div className="range-field"><label className="param-label">{t("label-gen-x-max")}</label><input className="num-input" type="number" value={genXMax} onChange={e => setGenXMax(e.target.value)} /></div>
+                  <div className="range-field"><label className="param-label" htmlFor="gen-x-min">{t("label-gen-x-min")}</label><input id="gen-x-min" className="num-input" type="text" inputMode="numeric" value={genXMin} onChange={e => setGenXMin(e.target.value)} /></div>
+                  <div className="range-field"><label className="param-label" htmlFor="gen-x-max">{t("label-gen-x-max")}</label><input id="gen-x-max" className="num-input" type="text" inputMode="numeric" value={genXMax} onChange={e => setGenXMax(e.target.value)} /></div>
                 </div>
               </div>
-              {genVarMode === "3var" && (
+              {(genSearchScope === "bounded" || genVarMode === "3var") && (
                 <div className="param-section">
                   <div className="range-group two-col">
-                    <div className="range-field"><label className="param-label">{t("label-gen-y-min")}</label><input className="num-input" type="number" value={genYMin} onChange={e => setGenYMin(e.target.value)} /></div>
-                    <div className="range-field"><label className="param-label">{t("label-gen-y-max")}</label><input className="num-input" type="number" value={genYMax} onChange={e => setGenYMax(e.target.value)} /></div>
+                    <div className="range-field"><label className="param-label" htmlFor="gen-y-min">{t("label-gen-y-min")}</label><input id="gen-y-min" className="num-input" type="text" inputMode="numeric" value={genYMin} onChange={e => setGenYMin(e.target.value)} /></div>
+                    <div className="range-field"><label className="param-label" htmlFor="gen-y-max">{t("label-gen-y-max")}</label><input id="gen-y-max" className="num-input" type="text" inputMode="numeric" value={genYMax} onChange={e => setGenYMax(e.target.value)} /></div>
                   </div>
                 </div>
               )}
             </>
           )}
 
-          {(solverMode === "ec" || genPointType !== "integer") && (
+          {(solverMode === "ec" || (genSearchScope === "discovery" && genPointType !== "integer")) && (
             <div className="param-section">
               <label className="param-label" htmlFor="deep-engine">
                 Deep elliptic engine
@@ -2625,8 +2729,8 @@ ${tableRows}
           {/* Warning */}
           {warning && <div className="warning-banner">⚠ {warning}</div>}
           {searchScope && (
-            <div className="exact-scope-banner">
-              <strong>Exact search scope</strong>
+            <div className={"exact-scope-banner" + (completionSummary === "Partial results" ? " partial-scope" : "")}>
+              <strong>{completionSummary || "Exact search scope"}</strong>
               <span>{searchScope}</span>
             </div>
           )}
@@ -2767,11 +2871,11 @@ ${tableRows}
           {nSummary.length > 0 && (
             <div style={{marginBottom:14}}>
               <div className="n-summary-title">
-                {solverMode === "gen" && genPointType !== "integer"
-                  ? "n values represented in exact rational solutions"
+                {solverMode === "gen"
+                  ? "Distinct n values represented in returned solutions"
                   : t("n-summary-title")}
               </div>
-              {!(solverMode === "gen" && genPointType !== "integer") && (
+              {solverMode !== "gen" && (
                 <div className="n-summary-header"><span className="n-summary-count">{nSummary.length}</span> / {nTested.toLocaleString()}</div>
               )}
               <div className="n-chips-row">{nSummary.map((n,i) => <span key={i} className="n-chip">{String(n)}</span>)}</div>

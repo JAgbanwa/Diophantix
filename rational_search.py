@@ -139,6 +139,74 @@ def domain_value_count(values: Sequence[Fraction | int]) -> int:
     return len(values)
 
 
+def domain_product_count(values: Sequence[Sequence[Fraction | int]]) -> int:
+    """Count a finite Cartesian grid without materializing its coordinates."""
+    count = 1
+    for axis_values in values:
+        count *= domain_value_count(axis_values)
+    return count
+
+
+def _ordered_domain_value(values: Sequence[Fraction | int], index: int) -> Fraction:
+    """Index a lazy integer interval by magnitude, or a fraction list by rank."""
+    if not isinstance(values, range) or values.step != 1:
+        return _as_fraction(values[index])
+    lower, upper = values.start, values.stop - 1
+    if lower >= 0:
+        return Fraction(lower + index)
+    if upper <= 0:
+        return Fraction(upper - index)
+    if index == 0:
+        return Fraction(0)
+    # Interleave the part with both signs, then continue on the longer side.
+    # This is O(1) even when the interval endpoints exceed machine integers.
+    paired = min(-lower, upper)
+    if index <= 2 * paired:
+        return Fraction(-(index + 1) // 2 if index % 2 else index // 2)
+    magnitude = index - paired
+    return Fraction(-magnitude if -lower > upper else magnitude)
+
+
+def iter_domain_product(
+    values: Sequence[Sequence[Fraction | int]],
+) -> Iterator[tuple[Fraction, ...]]:
+    """Visit a finite grid fairly, reaching small coordinates on every axis.
+
+    Integer intervals are ranked by increasing absolute value (negative first
+    on ties). Fraction lists keep their supplied height order. The grid grows
+    in max-index shells, so no coordinate waits for a huge inner interval to
+    finish. Each shell is split into disjoint faces by its first maximal axis;
+    every tuple appears exactly once, with O(number of axes) working memory.
+    """
+    counts = tuple(domain_value_count(axis_values) for axis_values in values)
+    if not counts:
+        yield ()
+        return
+    if any(count == 0 for count in counts):
+        return
+    current = [Fraction(0)] * len(values)
+
+    def face(axis: int, anchor: int, radius: int) -> Iterator[tuple[Fraction, ...]]:
+        if axis == len(values):
+            yield tuple(current)
+            return
+        if axis == anchor:
+            current[axis] = _ordered_domain_value(values[axis], radius)
+            yield from face(axis + 1, anchor, radius)
+            return
+        # Earlier coordinates are strictly below the shell radius. Later
+        # coordinates may reach it, assigning corners to exactly one face.
+        stop = min(counts[axis], radius + (axis > anchor))
+        for index in range(stop):
+            current[axis] = _ordered_domain_value(values[axis], index)
+            yield from face(axis + 1, anchor, radius)
+
+    for radius in range(max(counts)):
+        for anchor in range(len(values) - 1, -1, -1):
+            if radius < counts[anchor]:
+                yield from face(0, anchor, radius)
+
+
 def _sqrt_fraction(value: Fraction) -> Fraction | None:
     if value < 0:
         return None
@@ -1503,12 +1571,13 @@ class ExactRationalPlan:
 
     @property
     def candidate_count(self) -> int:
-        count = 1
-        for values in self.scan_values:
-            count *= domain_value_count(values)
-        return count
+        return domain_product_count(self.scan_values)
 
     def assignments(self) -> Iterator[dict[Symbol, Fraction]]:
+        if self.variable_domains is not None:
+            for values in iter_domain_product(self.scan_values):
+                yield dict(zip(self.scan_variables, values))
+            return
         # itertools.product materializes each input before yielding. Nested
         # iteration keeps integer ranges lazy so time limits can be enforced
         # between assignments even when a user supplies enormous intervals.
@@ -1593,6 +1662,11 @@ class ExactRationalPlan:
             f"{scan_text}; for each assignment, every {solved_domain} "
             f"{self.solve_variable}-root is solved exactly with no magnitude bound."
         )
+        if self.scan_variables and self.variable_domains is not None:
+            scope += (
+                " Scanned coordinates expand together in order of small "
+                "absolute integer values and fraction height."
+            )
         if self.has_variable_denominator:
             scope += (
                 " Rational denominators are cleared symbolically and every "
@@ -1609,8 +1683,9 @@ def build_exact_rational_plan(
     preferred_solve_variable: Symbol | None = None,
     integral_priority_variable: Symbol | None = None,
     variable_domains: Mapping[Symbol, str] | None = None,
+    allow_empty_scan: bool = False,
 ) -> ExactRationalPlan:
-    """Compile an exact-rational projection for a rational polynomial."""
+    """Compile a projection; bounded callers may allow an empty finite grid."""
     active_variables = tuple(
         variable for variable in variables if variable in expression.free_symbols
     )
@@ -1667,18 +1742,20 @@ def build_exact_rational_plan(
         )
     ]
     if not feasible_solve_variables:
-        raise ExactRationalSearchError(
-            "At least two configured intervals contain no admissible value "
-            "in the selected domains at this height. Increase H, widen the "
-            "intervals, or change the variable domains."
-        )
+        if not allow_empty_scan:
+            raise ExactRationalSearchError(
+                "At least two configured intervals contain no admissible value "
+                "in the selected domains at this height. Increase H, widen the "
+                "intervals, or change the variable domains."
+            )
+        feasible_solve_variables = list(active_variables)
 
     if preferred_solve_variable is not None:
         if preferred_solve_variable not in active_variables:
             raise ExactRationalSearchError(
                 f"Cannot solve for absent variable {preferred_solve_variable}."
             )
-        if preferred_solve_variable not in feasible_solve_variables:
+        if preferred_solve_variable not in feasible_solve_variables and not allow_empty_scan:
             raise ExactRationalSearchError(
                 f"The configured scan intervals cannot support solving for "
                 f"{preferred_solve_variable} at height {height}."
@@ -1686,14 +1763,26 @@ def build_exact_rational_plan(
         solve_variable = preferred_solve_variable
     else:
         preference = {"y": 0, "x": 1, "n": 2}
-        solve_variable = min(
-            feasible_solve_variables,
-            key=lambda variable: (
-                degrees[variable],
-                -domain_value_count(candidate_values[variable]),
-                preference.get(str(variable), 3),
-            ),
+        fractional_variables = (
+            [variable for variable in active_variables if domains[variable] != "integer"]
+            if domains is not None else []
         )
+        if (
+            len(fractional_variables) == 1
+            and fractional_variables[0] in feasible_solve_variables
+        ):
+            # Solving the only potentially fractional coordinate avoids an
+            # artificial H restriction on mixed integer/rational searches.
+            solve_variable = fractional_variables[0]
+        else:
+            solve_variable = min(
+                feasible_solve_variables,
+                key=lambda variable: (
+                    degrees[variable],
+                    -domain_value_count(candidate_values[variable]),
+                    preference.get(str(variable), 3),
+                ),
+            )
     scan_variables = tuple(
         variable for variable in active_variables if variable != solve_variable
     )
