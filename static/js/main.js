@@ -413,31 +413,74 @@ fetchLatex(exprInput.value);
 /* ═══════════════════════════════════════════════════════════════════════════
    LATEX IMPORT
    ═══════════════════════════════════════════════════════════════════════════ */
+async function requestLatexConversion(latex, mode) {
+  let response;
+  try {
+    response = await fetch("/api/from_latex", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ latex, mode }),
+    });
+  } catch (_) {
+    throw new Error("Could not reach the equation converter. Check your connection and retry.");
+  }
+  let data = null;
+  try {
+    const payload = await response.json();
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) data = payload;
+  } catch (_) {
+    // Proxy and server errors can return HTML rather than the API's JSON.
+  }
+  if (!response.ok) {
+    throw new Error(typeof data?.error === "string" && data.error.trim()
+      ? "Error: " + data.error
+      : `Equation conversion failed (HTTP ${response.status}). Please retry.`);
+  }
+  if (!data || typeof data.ok !== "boolean") {
+    throw new Error("The equation converter returned an invalid response. Please retry.");
+  }
+  if (!data.ok) {
+    throw new Error(typeof data.error === "string" && data.error.trim()
+      ? "Error: " + data.error
+      : "Equation conversion failed. Please retry.");
+  }
+  const general = mode === "gen" || data.auto_gen === true;
+  const value = general ? data.eq : data.expr;
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error("The equation converter returned an incomplete response. Please retry.");
+  }
+  return { value, general };
+}
+
 btnConvertLatex.addEventListener("click", async () => {
+  if (btnConvertLatex.disabled) return;
   const raw = latexPasteInput.value.trim();
   if (!raw) { latexConvertStatus.textContent = "Paste a LaTeX expression first."; latexConvertStatus.className = "latex-convert-status error"; return; }
+  btnConvertLatex.disabled = true;
   latexConvertStatus.textContent = "Converting…";
   latexConvertStatus.className = "latex-convert-status";
   try {
-    const resp = await fetch("/api/from_latex", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ latex: raw }),
-    });
-    const data = await resp.json();
-    if (data.ok) {
-      exprInput.value = data.expr;
+    const converted = await requestLatexConversion(raw, "ec");
+    if (converted.general) {
+      switchSolverMode("gen");
+      genEqIn.value = converted.value;
+      genLatexPasteInput.value = raw;
+      genLatexConvertStatus.textContent = "Loaded as General Diophantine (equation uses y).";
+      genLatexConvertStatus.className = "latex-convert-status ok";
+      document.getElementById("gen-latex-import").open = true;
+      renderGenPreview(converted.value);
+    } else {
+      exprInput.value = converted.value;
       latexConvertStatus.textContent = "✓ Loaded into expression field!";
       latexConvertStatus.className = "latex-convert-status ok";
-      fetchLatex(data.expr);
+      fetchLatex(converted.value);
       document.getElementById("latex-import").open = false;
-    } else {
-      latexConvertStatus.textContent = "Error: " + data.error;
-      latexConvertStatus.className = "latex-convert-status error";
     }
-  } catch (_) {
-    latexConvertStatus.textContent = "Request failed — is the server running?";
+  } catch (error) {
+    latexConvertStatus.textContent = error instanceof Error ? error.message : "Equation conversion failed. Please retry.";
     latexConvertStatus.className = "latex-convert-status error";
+  } finally {
+    btnConvertLatex.disabled = false;
   }
 });
 
@@ -447,34 +490,28 @@ const genLatexPasteInput    = document.getElementById("gen-latex-paste-input");
 const genLatexConvertStatus = document.getElementById("gen-latex-convert-status");
 
 btnConvertLatexGen.addEventListener("click", async () => {
+  if (btnConvertLatexGen.disabled) return;
   const raw = genLatexPasteInput.value.trim();
   if (!raw) {
     genLatexConvertStatus.textContent = "Paste a LaTeX equation first.";
     genLatexConvertStatus.className = "latex-convert-status error";
     return;
   }
+  btnConvertLatexGen.disabled = true;
   genLatexConvertStatus.textContent = "Converting…";
   genLatexConvertStatus.className = "latex-convert-status";
   try {
-    const resp = await fetch("/api/from_latex", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ latex: raw, mode: "gen" }),
-    });
-    const data = await resp.json();
-    if (data.ok) {
-      genEqIn.value = data.eq;
-      genLatexConvertStatus.textContent = "✓ Loaded into equation field!";
-      genLatexConvertStatus.className = "latex-convert-status ok";
-      renderGenPreview(data.eq);
-      document.getElementById("gen-latex-import").open = false;
-    } else {
-      genLatexConvertStatus.textContent = "Error: " + data.error;
-      genLatexConvertStatus.className = "latex-convert-status error";
-    }
-  } catch (_) {
-    genLatexConvertStatus.textContent = "Request failed — is the server running?";
+    const converted = await requestLatexConversion(raw, "gen");
+    genEqIn.value = converted.value;
+    genLatexConvertStatus.textContent = "✓ Loaded into equation field!";
+    genLatexConvertStatus.className = "latex-convert-status ok";
+    renderGenPreview(converted.value);
+    document.getElementById("gen-latex-import").open = false;
+  } catch (error) {
+    genLatexConvertStatus.textContent = error instanceof Error ? error.message : "Equation conversion failed. Please retry.";
     genLatexConvertStatus.className = "latex-convert-status error";
+  } finally {
+    btnConvertLatexGen.disabled = false;
   }
 });
 

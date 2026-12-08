@@ -416,6 +416,48 @@ function computeHeight(...coordinates: (string | number)[]): string {
   } catch { return ""; }
 }
 
+async function requestLatexConversion(latex: string, mode: "ec" | "gen") {
+  let response: Response;
+  try {
+    response = await fetch("/api/from_latex", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ latex, mode }),
+    });
+  } catch {
+    throw new Error("Could not reach the equation converter. Check your connection and retry.");
+  }
+
+  let data: Record<string, unknown> | null = null;
+  try {
+    const payload: unknown = await response.json();
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+      data = payload as Record<string, unknown>;
+    }
+  } catch {
+    // A proxy or server error can return HTML instead of the conversion API's JSON.
+  }
+  if (!response.ok) {
+    throw new Error(typeof data?.error === "string" && data.error.trim()
+      ? `Error: ${data.error}`
+      : `Equation conversion failed (HTTP ${response.status}). Please retry.`);
+  }
+  if (!data || typeof data.ok !== "boolean") {
+    throw new Error("The equation converter returned an invalid response. Please retry.");
+  }
+  if (!data.ok) {
+    throw new Error(typeof data.error === "string" && data.error.trim()
+      ? `Error: ${data.error}`
+      : "Equation conversion failed. Please retry.");
+  }
+  const general = mode === "gen" || data.auto_gen === true;
+  const value = general ? data.eq : data.expr;
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error("The equation converter returned an incomplete response. Please retry.");
+  }
+  return { value, general };
+}
+
 /* ══════════════════════════════════════════════════════════════════════════
    MAIN COMPONENT
    ══════════════════════════════════════════════════════════════════════════ */
@@ -473,6 +515,8 @@ export default function SolverPage() {
   const [latexPaste, setLatexPaste]     = useState("");
   const [latexStatus, setLatexStatus]   = useState("");
   const [latexStatusOk, setLatexStatusOk] = useState(false);
+  const [latexImportOpen, setLatexImportOpen] = useState(false);
+  const [isLatexConverting, setIsLatexConverting] = useState(false);
 
   /* ── Search state ─────────────────────────────────────────────────────── */
   const [isSearching, setIsSearching] = useState(false);
@@ -834,24 +878,25 @@ export default function SolverPage() {
 
   async function convertLatex() {
     if (!latexPaste.trim()) { setLatexStatus("Paste a LaTeX expression first."); setLatexStatusOk(false); return; }
+    if (isLatexConverting) return;
+    setIsLatexConverting(true);
     setLatexStatus("Converting…"); setLatexStatusOk(false);
     try {
-      const r = await fetch("/api/from_latex", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({latex: latexPaste, mode: solverMode}) });
-      const d = await r.json();
-      if (d.ok) {
-        if (d.auto_gen) {
-          // Backend detected a full equation with y — switch to gen mode automatically
-          setSolverMode("gen"); setGenEq(d.eq);
-          setLatexStatus("Loaded as General Diophantine (equation uses y)."); setLatexStatusOk(true);
-        } else if (solverMode === "gen") {
-          setGenEq(d.eq || d.expr);
-          setLatexStatus("Loaded!"); setLatexStatusOk(true);
-        } else {
-          setExpr(d.expr);
-          setLatexStatus("Loaded!"); setLatexStatusOk(true);
-        }
-      } else { setLatexStatus("Error: " + d.error); setLatexStatusOk(false); }
-    } catch { setLatexStatus("Request failed — is the server running?"); setLatexStatusOk(false); }
+      const converted = await requestLatexConversion(latexPaste, solverMode);
+      if (converted.general) {
+        setSolverMode("gen"); setGenEq(converted.value);
+        setLatexStatus(solverMode === "gen" ? "Loaded!" : "Loaded as General Diophantine (equation uses y).");
+      } else {
+        setExpr(converted.value);
+        setLatexStatus("Loaded!");
+      }
+      setLatexStatusOk(true);
+    } catch (error) {
+      setLatexStatus(error instanceof Error ? error.message : "Equation conversion failed. Please retry.");
+      setLatexStatusOk(false);
+    } finally {
+      setIsLatexConverting(false);
+    }
   }
 
   /* ── Build search URL ─────────────────────────────────────────────────── */
@@ -2208,6 +2253,20 @@ ${tableRows}
   /* ════════════════════════════════════════════════════════════════════════
      RENDER
      ════════════════════════════════════════════════════════════════════════ */
+  const latexPasteId = solverMode === "gen" ? "gen-latex-paste" : "latex-paste";
+  const latexImportPanel = (
+    <details className="latex-import" open={latexImportOpen} onToggle={event => setLatexImportOpen(event.currentTarget.open)}>
+      <summary>{t("latex-import-sum")}</summary>
+      <div className="latex-import-body">
+        <label className="param-label" htmlFor={latexPasteId}>{t("label-latex-paste")}</label>
+        <textarea id={latexPasteId} className="latex-textarea" rows={3} spellCheck={false} readOnly={isLatexConverting} placeholder={t("ph-latex-paste")} value={latexPaste} onChange={event => { setLatexPaste(event.target.value); setLatexStatus(""); }} />
+        <div className="latex-import-row">
+          <button className="btn btn-ghost btn-sm" type="button" onClick={convertLatex} disabled={isLatexConverting}>{t("btn-convert-latex")}</button>
+          {latexStatus && <span className={"latex-status"+(latexStatusOk?" ok":" err")} role="status" aria-live="polite">{latexStatus}</span>}
+        </div>
+      </div>
+    </details>
+  );
   return (
     <>
       {/* ── Animated background canvas ── */}
@@ -2402,17 +2461,7 @@ ${tableRows}
                     : <span className="dim">{t("latex-preview-dim")}</span>
                   }
                 </div>
-                <details className="latex-import">
-                  <summary>{t("latex-import-sum")}</summary>
-                  <div className="latex-import-body">
-                    <label className="param-label" htmlFor="latex-paste">{t("label-latex-paste")}</label>
-                    <textarea id="latex-paste" className="latex-textarea" rows={3} spellCheck={false} placeholder={t("ph-latex-paste")} value={latexPaste} onChange={e => setLatexPaste(e.target.value)} />
-                    <div className="latex-import-row">
-                      <button className="btn btn-ghost btn-sm" type="button" onClick={convertLatex}>{t("btn-convert-latex")}</button>
-                      {latexStatus && <span className={"latex-status"+(latexStatusOk?" ok":" err")}>{latexStatus}</span>}
-                    </div>
-                  </div>
-                </details>
+                {latexImportPanel}
                 <p className="hint">{t("hint-expr")}</p>
               </div>
 
@@ -2509,6 +2558,7 @@ ${tableRows}
                     <p className="hint">Adjacent denominator factors have been grouped together. Use parentheses to make the intended grouping explicit.</p>
                   </div>
                 )}
+                {latexImportPanel}
               </div>
               <div className="param-section exact-domain-control">
                 <div className="param-label" id="general-domains-label">Choose a domain for each variable</div>

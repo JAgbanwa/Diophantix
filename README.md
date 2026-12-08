@@ -206,6 +206,20 @@ keeps its existing arithmetic meaning: `1/x*(x+1)` means `(1/x)*(x+1)`, while
 `1/x(x+1)` means `1/(x*(x+1))`. Explicit denominator parentheses remain a clear
 way to specify the intended equation.
 
+Both solver sections provide **Paste LaTeX**. In General Diophantine mode,
+conversion loads the full equation into the equation field without starting
+a search or changing the selected domains and coordinate bounds. Ordinary
+arithmetic and supported LaTeX, including fractions such as
+`\frac{36n^3 + 54n^2 + 27n - 58}{x(6n+3+x)^2}`, use the same multiplication
+and denominator rules as directly typed equations. Conversion preserves
+the original denominator exclusions and exact numeric literals.
+
+`POST /api/from_latex` accepts a JSON object with a `latex` string and
+`mode: "gen"` or `mode: "ec"`. Invalid input returns a structured JSON error.
+The interface distinguishes invalid input, HTTP failures, malformed service
+responses, and connection failures, while retaining the pasted text so it
+can be corrected or retried.
+
 `POST /api/normalize-equation` accepts `{"eq": "..."}` and returns
 `normalized_equation` and `input_normalization` without starting a search.
 The solver's `start` and `done` events include the same fields. Malformed input
