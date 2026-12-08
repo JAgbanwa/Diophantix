@@ -306,6 +306,15 @@
 }
 .exact-scope-banner.partial-scope { border-left-color: var(--amber); }
 .exact-scope-banner.partial-scope strong { color: var(--amber); }
+.equation-interpretation {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  margin-top: 8px;
+  font-size: .8rem;
+}
+.equation-interpretation strong { display: block; margin-bottom: 6px; }
+.equation-interpretation code { overflow-wrap: anywhere; white-space: pre-wrap; }
 @media (max-width: 600px) {
   .exact-scope-banner { grid-template-columns: 1fr; gap: 4px; }
   .exact-scope-banner strong { white-space: normal; }

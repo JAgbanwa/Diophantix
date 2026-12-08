@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import product
-from math import gcd, isqrt
+from math import ceil, floor, gcd, isqrt
 from typing import Iterator, Mapping, Sequence
 
 from sympy import (
@@ -48,8 +48,8 @@ def format_fraction(value: Fraction) -> str:
 
 
 def reduced_rationals(
-    lower: int,
-    upper: int,
+    lower: Fraction | int,
+    upper: Fraction | int,
     height: int,
 ) -> list[Fraction]:
     """Enumerate every reduced p/q in [lower, upper] of projective height <= H.
@@ -64,8 +64,10 @@ def reduced_rationals(
 
     values: list[Fraction] = []
     for denominator in range(1, height + 1):
-        numerator_min = max(-height, lower * denominator)
-        numerator_max = min(height, upper * denominator)
+        # Fraction.__ceil__/__floor__ keep decimal and fractional endpoints
+        # exact; converting either bound to float would move close boundaries.
+        numerator_min = max(-height, ceil(lower * denominator))
+        numerator_max = min(height, floor(upper * denominator))
         for numerator in range(numerator_min, numerator_max + 1):
             if gcd(abs(numerator), denominator) != 1:
                 continue
@@ -108,21 +110,23 @@ def value_matches_domain(value: Fraction | int, domain: str) -> bool:
 
 
 def domain_values(
-    lower: int,
-    upper: int,
+    lower: Fraction | int,
+    upper: Fraction | int,
     height: int,
     domain: str,
 ) -> Sequence[Fraction | int]:
     """Enumerate a scan domain without applying a rational height to integers.
 
     Integer intervals remain lazy, including intervals with enormous endpoints.
+    Exact fractional endpoints are inclusive; an interval with no integer is
+    represented by an empty range rather than by rounding to a nearby value.
     Fractional domains use the existing bounded projective-height enumeration.
     """
     value_matches_domain(0, domain)  # Validate even empty search intervals.
     if lower > upper:
         raise ExactRationalSearchError("Search interval minimum exceeds maximum.")
     if domain == "integer":
-        return range(lower, upper + 1)
+        return range(ceil(lower), floor(upper) + 1)
     return tuple(
         value
         for value in reduced_rationals(lower, upper, height)
@@ -1566,7 +1570,7 @@ class ExactRationalPlan:
     has_variable_denominator: bool
     polynomial_degree: int
     height: int
-    bounds: Mapping[Symbol, tuple[int, int]]
+    bounds: Mapping[Symbol, tuple[Fraction | int, Fraction | int]]
     variable_domains: Mapping[Symbol, str] | None = None
 
     @property
@@ -1678,7 +1682,7 @@ class ExactRationalPlan:
 def build_exact_rational_plan(
     expression,
     variables: Sequence[Symbol],
-    bounds: Mapping[Symbol, tuple[int, int]],
+    bounds: Mapping[Symbol, tuple[Fraction | int, Fraction | int]],
     height: int,
     preferred_solve_variable: Symbol | None = None,
     integral_priority_variable: Symbol | None = None,

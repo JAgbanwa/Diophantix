@@ -288,6 +288,8 @@ interface HistoryItem {
   fullBoxComplete?: boolean;
   stopReason?: string;
   scope?: string;
+  normalizedEquation?: string;
+  inputNormalization?: string | null;
   rationalHeightVariables?: string[];
   assignmentsChecked?: number | string;
   candidatePairs?: number | string;
@@ -331,6 +333,7 @@ const EXAMPLES = [
   { name:"Pythagorean triples", eq:"x**2 + y**2 = n**2", nm:"1", nx:"30", xm:"0", xx:"30", ym:"-100", yx:"100", desc:"All triples with legs ≤30.", mode:"gen" },
   { name:"Sum of two cubes", eq:"x**3 + y**3 = n", nm:"1", nx:"2000", xm:"-15", xx:"15", ym:"-100", yx:"100", desc:"Which n=sum of two integer cubes? Finds 1729.", mode:"gen" },
   { name:"y³−y=x⁴−2x−2", eq:"y**3 - y = x**4 - 2*x - 2", nm:"0", nx:"0", xm:"-100", xx:"100", ym:"-100", yx:"100", desc:"Degree 3 in y, degree 4 in x.", mode:"gen" },
+  { name:"Coprime n, x; 1 ≤ y ≤ 1.10", eq:"y^2 = 1 + (36*n^3 + 54*n^2 + 27*n - 58)/(x*(6*n+3+x)^2)", nm:"-1e20", nx:"1e20", xm:"-1e20", xx:"1e20", ym:"1", yx:"1.10", domains: { n:"integer", x:"integer", y:"rational" } as VariableDomains, coprimeNX:true, desc:"Large finite search with integral n and x, gcd(n,x)=1 and rational noninteger y between 1 and 11/10. Load and adjust before running.", mode:"gen" },
 ];
 
 const FONT_OPTIONS = [
@@ -445,10 +448,12 @@ export default function SolverPage() {
   const [skipZeroX, setSkipZeroX] = useState(false);
   // Gen mode
   const [genEq, setGenEq]     = useState("y**3 - y = x**4 - 2*x - 2");
+  const genEqRef = useRef(genEq);
   const [genXMin, setGenXMin] = useState("-50");
   const [genXMax, setGenXMax] = useState("50");
-  const [genYMin, setGenYMin] = useState("-1000");
-  const [genYMax, setGenYMax] = useState("1000");
+  const [genYMin, setGenYMin] = useState("1");
+  const [genYMax, setGenYMax] = useState("1.10");
+  const [equationInterpretation, setEquationInterpretation] = useState<{ input: string; normalized: string } | null>(null);
   const [genDomains, setGenDomains] = useState<VariableDomains>(DEFAULT_DOMAINS);
   const [genCoprimeNX, setGenCoprimeNX] = useState(false);
   const genPointType = GENERAL_VARIABLES.every(variable => genDomains[variable] === "integer") ? "integer" : "all";
@@ -657,6 +662,31 @@ export default function SolverPage() {
     const id = setInterval(() => setFactIdx(i => (i + 1) % MATH_FACTS.length), 9000);
     return () => clearInterval(id);
   }, []);
+
+  /* ── Optional equation interpretation preview ───────────────────────── */
+  useEffect(() => { genEqRef.current = genEq; }, [genEq]);
+  useEffect(() => {
+    if (solverMode !== "gen" || !genEq.trim()) return;
+    const controller = new AbortController();
+    let active = true;
+    const timer = setTimeout(async () => {
+      try {
+        const response = await fetch("/api/normalize-equation", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ eq: genEq }),
+          signal: controller.signal,
+        });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (active && data.ok) setEquationInterpretation(
+          data.input_normalization && typeof data.normalized_equation === "string"
+            ? { input: genEq, normalized: data.normalized_equation } : null,
+        );
+      } catch { /* Older services may not provide the optional preview. */ }
+    }, 400);
+    return () => { active = false; clearTimeout(timer); controller.abort(); };
+  }, [genEq, solverMode]);
 
   /* ── Wallpaper canvas animation ──────────────────────────────────────── */
   useEffect(() => {
@@ -996,6 +1026,11 @@ export default function SolverPage() {
           nTotalRef.current = msg.n_count;
           if (msg.scope) setSearchScope(msg.scope);
           searchMetaRef.current.scope = msg.scope || "";
+          searchMetaRef.current.normalizedEquation = msg.normalized_equation;
+          searchMetaRef.current.inputNormalization = msg.input_normalization;
+          if (genEqRef.current === genEq && msg.input_normalization && typeof msg.normalized_equation === "string") {
+            setEquationInterpretation({ input: genEq, normalized: msg.normalized_equation });
+          }
           searchMetaRef.current.candidatePairs = msg.candidate_pairs_exact ?? msg.candidate_pairs ?? msg.total_evals;
           searchMetaRef.current.rationalHeightVariables = msg.rational_height_variables || [];
           if (msg.curve_classification) {
@@ -1052,6 +1087,8 @@ export default function SolverPage() {
           meta.fullBoxComplete = complete && genSearchScope === "bounded" && msg.full_box_complete === true;
           meta.stopReason = msg.stop_reason || (msg.timed_out ? "time_limit" : undefined);
           meta.scope = msg.scope || meta.scope;
+          meta.normalizedEquation = msg.normalized_equation ?? meta.normalizedEquation;
+          meta.inputNormalization = msg.input_normalization ?? meta.inputNormalization;
           meta.rationalHeightVariables = msg.rational_height_variables || meta.rationalHeightVariables;
           meta.assignmentsChecked = msg.candidate_pairs_checked_exact ?? msg.assignments_checked_exact ?? msg.candidate_pairs_checked ?? msg.assignments_checked;
           meta.candidatePairs = msg.candidate_pairs_exact ?? msg.candidate_pairs ?? meta.candidatePairs;
@@ -1154,6 +1191,8 @@ export default function SolverPage() {
       fullBoxComplete: meta.fullBoxComplete,
       stopReason: meta.stopReason,
       scope: meta.scope,
+      normalizedEquation: meta.normalizedEquation,
+      inputNormalization: meta.inputNormalization,
       rationalHeightVariables: meta.rationalHeightVariables,
       assignmentsChecked: meta.assignmentsChecked,
       candidatePairs: meta.candidatePairs,
@@ -1181,6 +1220,8 @@ export default function SolverPage() {
   function loadHistoryItem(h: HistoryItem) {
     if (h.mode === "gen") {
       setSolverMode("gen"); setGenEq(h.genEq || "");
+      setEquationInterpretation(h.inputNormalization && h.normalizedEquation
+        ? { input: h.genEq || "", normalized: h.normalizedEquation } : null);
       setGenXMin(h.genXMin || "-50"); setGenXMax(h.genXMax || "50");
       setGenYMin(h.genYMin || "-1000"); setGenYMax(h.genYMax || "1000");
       const fallbackDomain = h.genPointType === "integer" ? "integer" : "all";
@@ -1249,6 +1290,15 @@ export default function SolverPage() {
       if ((ex as any).xx) setGenXMax(String((ex as any).xx));
       if ((ex as any).ym) setGenYMin(String((ex as any).ym));
       if ((ex as any).yx) setGenYMax(String((ex as any).yx));
+      if (ex.domains) {
+        setGenDomains(ex.domains);
+        setGenCoprimeNX(Boolean(ex.coprimeNX));
+        setGenSearchScope("bounded");
+        setGenRationalHeight("12"); setGenSolutionLimit("2000");
+        setGenVarMode("3var");
+        setSkipZeroN(false); setSkipZeroX(false);
+        setPointFilter("all");
+      }
     } else {
       setSolverMode("ec");
       if (ex.expr) setExpr(ex.expr);
@@ -1813,8 +1863,8 @@ export default function SolverPage() {
   function exportCSV() {
     const meta = searchMetaRef.current;
     const domains: VariableDomains | undefined = meta.mode === "gen" ? meta.genDomains : undefined;
-    const domainHeader = domains ? ",n_domain,x_domain,y_domain,coprime_nx,search_scope,n_min,n_max,x_min,x_max,y_min,y_max,rational_height,solution_limit,search_complete,full_box_complete,stop_reason,rational_height_variables,assignments_checked,candidate_pairs" : "";
-    const domainValues = domains ? "," + [domains.n, domains.x, domains.y, Boolean(meta.genCoprimeNX), meta.genSearchScope, meta.nMin, meta.nMax, meta.genXMin, meta.genXMax, meta.genYMin, meta.genYMax, meta.genRationalHeight, meta.genSolutionLimit, meta.searchComplete === true, meta.fullBoxComplete === true, meta.stopReason || "", (meta.rationalHeightVariables || []).join(";"), meta.assignmentsChecked ?? "", meta.candidatePairs ?? ""].map(value => `"${String(value ?? "").replace(/"/g, '""')}"`).join(",") : "";
+    const domainHeader = domains ? ",n_domain,x_domain,y_domain,coprime_nx,search_scope,n_min,n_max,x_min,x_max,y_min,y_max,rational_height,solution_limit,search_complete,full_box_complete,stop_reason,rational_height_variables,assignments_checked,candidate_pairs,input_equation,normalized_equation,input_normalization" : "";
+    const domainValues = domains ? "," + [domains.n, domains.x, domains.y, Boolean(meta.genCoprimeNX), meta.genSearchScope, meta.nMin, meta.nMax, meta.genXMin, meta.genXMax, meta.genYMin, meta.genYMax, meta.genRationalHeight, meta.genSolutionLimit, meta.searchComplete === true, meta.fullBoxComplete === true, meta.stopReason || "", (meta.rationalHeightVariables || []).join(";"), meta.assignmentsChecked ?? "", meta.candidatePairs ?? "", meta.equation, meta.normalizedEquation, meta.inputNormalization].map(value => `"${String(value ?? "").replace(/"/g, '""')}"`).join(",") : "";
     const rows = ["#,n,x,y" + domainHeader, ...solutions.map((s,i) => `${i+1},${s.n},${s.x},${s.y}${domainValues}`)];
     const blob = new Blob([rows.join("\n")], {type:"text/csv"});
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
@@ -1864,6 +1914,8 @@ export default function SolverPage() {
         + `\n  Result cap & ${meta.genSolutionLimit} \\\\`
         + (meta.rationalHeightVariables?.length ? `\n  Height-limited coordinates & ${meta.rationalHeightVariables.join(", ")} \\\\` : "")
         + `\n  $y$ range & $[${meta.genYMin},\\;${meta.genYMax}]$ \\\\`
+        + (meta.normalizedEquation ? `\n  Interpreted equation & $${meta.normalizedEquation.replace(/\*\*/g, "^").replace(/\*/g, " \\cdot ")}$ \\\\` : "")
+        + (meta.inputNormalization ? `\n% Input normalization: ${meta.inputNormalization.replace(/[\r\n]/g, " ")}\n` : "")
       : "";
 
     // Table rows grouped by n
@@ -1943,6 +1995,8 @@ ${tableRows}
           + `<tr><td>Rational scan height</td><td>H = ${escHtml(String(meta.genRationalHeight))}${meta.rationalHeightVariables?.length ? `; applies to ${escHtml(meta.rationalHeightVariables.join(", "))}` : ""}</td></tr>`
           + `<tr><td>Result cap</td><td>${escHtml(String(meta.genSolutionLimit))}</td></tr>`
           + `<tr><td>Search scope</td><td>${escHtml(meta.scope || searchScope || "Coverage has not been confirmed.")}</td></tr>`
+          + (meta.normalizedEquation ? `<tr><td>Interpreted equation</td><td>${escHtml(meta.normalizedEquation)}</td></tr>` : "")
+          + (meta.inputNormalization ? `<tr><td>Input interpretation</td><td>${escHtml(meta.inputNormalization)}</td></tr>` : "")
         : "";
 
       // Guard against tainted-canvas SecurityError
@@ -2447,7 +2501,14 @@ ${tableRows}
                   autoComplete="off"
                   spellCheck={false}
                 />
-                <p className="hint">{t("hint-gen")}</p>
+                <p className="hint">Enter LHS = RHS, or a single expression equal to zero, using n, x and y. Use ^ or ** for powers and * for multiplication. Group the whole denominator in parentheses.</p>
+                {equationInterpretation?.input === genEq && (
+                  <div className="equation-interpretation" role="note" aria-label="Interpreted equation">
+                    <strong>Interpreted equation</strong>
+                    <code>{equationInterpretation.normalized}</code>
+                    <p className="hint">Adjacent denominator factors have been grouped together. Use parentheses to make the intended grouping explicit.</p>
+                  </div>
+                )}
               </div>
               <div className="param-section exact-domain-control">
                 <div className="param-label" id="general-domains-label">Choose a domain for each variable</div>
@@ -2497,7 +2558,7 @@ ${tableRows}
                 </select>
                 {genSearchScope === "bounded" && (
                   <p className="hint">
-                    Every returned value stays inside its inclusive n, x and y interval. Integer scans cover the full intervals. Scanned rational coordinates also obey H; solved roots have no H cap. Requires a polynomial or rational-polynomial equation.
+                    Every returned value stays inside its inclusive n, x and y interval. Bounds accept exact decimals, scientific notation such as 1e20, or fractions such as 11/10. Integer domains scan only integers in the interval. Scanned rational coordinates also obey H; solved roots have no H cap. Requires a polynomial or rational-polynomial equation.
                   </p>
                 )}
                 {genPointType === "integer" && genSearchScope === "discovery" ? (
@@ -2577,22 +2638,23 @@ ${tableRows}
               </div>
               <div className="param-section">
                 <div className="range-group">
-                  <div className="range-field"><label className="param-label" htmlFor="gen-n-min">{t("label-n-min")}</label><input id="gen-n-min" className="num-input" type="text" inputMode="numeric" value={nMin} onChange={e => setNMin(e.target.value)} /></div>
-                  <div className="range-field"><label className="param-label" htmlFor="gen-n-max">{t("label-n-max")}</label><input id="gen-n-max" className="num-input" type="text" inputMode="numeric" value={nMax} onChange={e => setNMax(e.target.value)} /></div>
+                  <div className="range-field"><label className="param-label" htmlFor="gen-n-min">{t("label-n-min")}</label><input id="gen-n-min" className="num-input" type="text" inputMode={genSearchScope === "bounded" ? "decimal" : "numeric"} value={nMin} onChange={e => setNMin(e.target.value)} /></div>
+                  <div className="range-field"><label className="param-label" htmlFor="gen-n-max">{t("label-n-max")}</label><input id="gen-n-max" className="num-input" type="text" inputMode={genSearchScope === "bounded" ? "decimal" : "numeric"} value={nMax} onChange={e => setNMax(e.target.value)} /></div>
                 </div>
               </div>
               <div className="param-section">
                 <div className="range-group two-col">
-                  <div className="range-field"><label className="param-label" htmlFor="gen-x-min">{t("label-gen-x-min")}</label><input id="gen-x-min" className="num-input" type="text" inputMode="numeric" value={genXMin} onChange={e => setGenXMin(e.target.value)} /></div>
-                  <div className="range-field"><label className="param-label" htmlFor="gen-x-max">{t("label-gen-x-max")}</label><input id="gen-x-max" className="num-input" type="text" inputMode="numeric" value={genXMax} onChange={e => setGenXMax(e.target.value)} /></div>
+                  <div className="range-field"><label className="param-label" htmlFor="gen-x-min">{t("label-gen-x-min")}</label><input id="gen-x-min" className="num-input" type="text" inputMode={genSearchScope === "bounded" ? "decimal" : "numeric"} value={genXMin} onChange={e => setGenXMin(e.target.value)} /></div>
+                  <div className="range-field"><label className="param-label" htmlFor="gen-x-max">{t("label-gen-x-max")}</label><input id="gen-x-max" className="num-input" type="text" inputMode={genSearchScope === "bounded" ? "decimal" : "numeric"} value={genXMax} onChange={e => setGenXMax(e.target.value)} /></div>
                 </div>
               </div>
               {(genSearchScope === "bounded" || genVarMode === "3var") && (
                 <div className="param-section">
                   <div className="range-group two-col">
-                    <div className="range-field"><label className="param-label" htmlFor="gen-y-min">{t("label-gen-y-min")}</label><input id="gen-y-min" className="num-input" type="text" inputMode="numeric" value={genYMin} onChange={e => setGenYMin(e.target.value)} /></div>
-                    <div className="range-field"><label className="param-label" htmlFor="gen-y-max">{t("label-gen-y-max")}</label><input id="gen-y-max" className="num-input" type="text" inputMode="numeric" value={genYMax} onChange={e => setGenYMax(e.target.value)} /></div>
+                    <div className="range-field"><label className="param-label" htmlFor="gen-y-min">{t("label-gen-y-min")}</label><input id="gen-y-min" className="num-input" type="text" inputMode="decimal" aria-describedby={genSearchScope === "bounded" ? "general-y-range-hint" : undefined} value={genYMin} onChange={e => setGenYMin(e.target.value)} /></div>
+                    <div className="range-field"><label className="param-label" htmlFor="gen-y-max">{t("label-gen-y-max")}</label><input id="gen-y-max" className="num-input" type="text" inputMode="decimal" aria-describedby={genSearchScope === "bounded" ? "general-y-range-hint" : undefined} value={genYMax} onChange={e => setGenYMax(e.target.value)} /></div>
                   </div>
+                  {genSearchScope === "bounded" && <p className="hint" id="general-y-range-hint">The y interval bounds the value of y. From 1 to 1.10 means 1 ≤ y ≤ 11/10; the numerator and denominator of y may be much larger.</p>}
                 </div>
               )}
             </>
