@@ -247,6 +247,120 @@ test("Shared General search defaults to complete ranges and exposes the cap for 
   await expect(page.getByText("Congruence proofs are available when all variables are restricted to integers.")).toBeVisible();
 });
 
+test("General search preserves exact decimal, scientific and fraction bounds and shows denominator grouping", async ({ page, context }) => {
+  const rawEquation = "y^2 = 1 + (36n^3 + 54n^2 + 27n - 58)/x(6n+3+x)^2";
+  const normalizedEquation = "y**2 = 1 + (36*n**3 + 54*n**2 + 27*n - 58)/(x*(6*n+3+x)**2)";
+  const normalizationNote = `Implicit denominator products are grouped together. Interpreted equation: ${normalizedEquation}`;
+  const searches: URLSearchParams[] = [];
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.route("**/api/**", async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/normalize-equation") {
+      const { eq } = route.request().postDataJSON();
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, normalized_equation: normalizedEquation, input_normalization: eq === rawEquation ? normalizationNote : null }) });
+      return;
+    }
+    if (url.pathname === "/api/diophantine") {
+      searches.push(url.searchParams);
+      const calibrationInRange = url.searchParams.get("y_min") !== "1.02";
+      const events = [
+        { type: "start", n_count: 1, search_scope: "bounded", variable_domains: { n: "integer", x: "integer", y: "rational" }, coprime_nx: false, normalized_equation: normalizedEquation, input_normalization: normalizationNote, scope: "Inclusive exact bounds for all coordinates; roots in y have no height cap." },
+        { type: "solutions", data: calibrationInRange ? [{ n: "2", x: "16", y: "63/62", exact: true }] : [] },
+        { type: "done", search_scope: "bounded", complete: false, full_box_complete: false, stop_reason: calibrationInRange ? "solution_limit" : "time_limit", total_solutions: calibrationInRange ? 1 : 0, normalized_equation: normalizedEquation, input_normalization: normalizationNote },
+      ];
+      await route.fulfill({ status: 200, contentType: "text/event-stream", body: events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("") });
+      return;
+    }
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: false }) });
+  });
+
+  await page.goto("/app");
+  await page.getByRole("button", { name: "General Diophantine" }).click();
+  await expect(page.locator("#gen-y-min")).toHaveValue("1");
+  await expect(page.locator("#gen-y-max")).toHaveValue("1.10");
+  await page.locator(".examples-accordion > summary").click();
+  await page.getByText("Coprime n, x; 1 ≤ y ≤ 1.10", { exact: true }).click();
+  await expect(page.getByLabel("n domain", { exact: true })).toHaveValue("integer");
+  await expect(page.getByLabel("x domain", { exact: true })).toHaveValue("integer");
+  await expect(page.getByLabel("y domain", { exact: true })).toHaveValue("rational");
+  const coprime = page.getByRole("checkbox", { name: "Require gcd(n, x) = 1" });
+  await expect(coprime).toBeChecked();
+  await expect(page.locator("#gen-y-min")).toHaveValue("1");
+  await expect(page.locator("#gen-y-max")).toHaveValue("1.10");
+  await expect(page.locator("#general-y-range-hint")).toContainText("the numerator and denominator of y may be much larger");
+  expect(searches).toHaveLength(0);
+
+  // This exact calibration point has gcd(2, 16) = 2, so the test explicitly disables coprimality.
+  await coprime.uncheck();
+  await page.locator("#gen-eq").fill(rawEquation);
+  await page.locator("#gen-y-min").fill("1/1");
+  await page.getByLabel("Result cap", { exact: true }).fill("1");
+  const interpreted = page.getByRole("note", { name: "Interpreted equation" });
+  await expect(interpreted.getByText(normalizedEquation, { exact: true })).toBeVisible();
+  await expect(page.locator("#gen-eq")).toHaveValue(rawEquation);
+  await expect(page.locator("#gen-y-max")).toHaveAttribute("inputmode", "decimal");
+  expect(searches).toHaveLength(0);
+  await page.getByRole("button", { name: /Run Search/ }).click();
+  await expect(page.getByRole("cell", { name: "63/62", exact: true })).toBeVisible();
+  const expectedBounds = { n_min: "-1e20", n_max: "1e20", x_min: "-1e20", x_max: "1e20", y_min: "1/1", y_max: "1.10" };
+  for (const [name, value] of Object.entries(expectedBounds)) expect(searches[0].get(name)).toBe(value);
+  expect(searches[0].get("eq")).toBe(rawEquation);
+  expect(searches[0].get("coprime_nx")).toBeNull();
+
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("ecs-search-history") || "[]")[0]?.normalizedEquation)).toBe(normalizedEquation);
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("ecs-search-history") || "[]")[0]);
+  expect(saved).toMatchObject({ nMin: "-1e20", nMax: "1e20", genXMin: "-1e20", genXMax: "1e20", genYMin: "1/1", genYMax: "1.10", inputNormalization: normalizationNote });
+  // Editing the next equation must not replace the completed result's interpretation in exports.
+  await page.locator("#gen-eq").fill("y=2");
+  await expect(interpreted).toBeHidden();
+  const downloadPromise = page.waitForEvent("download");
+  await page.getByRole("button", { name: /Export CSV/ }).click();
+  const stream = await (await downloadPromise).createReadStream();
+  if (!stream) throw new Error("CSV download was not readable");
+  let csv = "";
+  for await (const chunk of stream) csv += chunk.toString();
+  expect(csv).toContain('"-1e20","1e20","-1e20","1e20","1/1","1.10"');
+  expect(csv).toContain(normalizedEquation);
+  expect(csv).toContain(normalizationNote);
+
+  await page.locator("#gen-eq").fill(rawEquation);
+  await page.getByRole("button", { name: "URL", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain("y_max=1.10");
+  const sharedURL = await page.evaluate(() => navigator.clipboard.readText());
+  const sharedParams = new URL(sharedURL).searchParams;
+  for (const [name, value] of Object.entries(expectedBounds)) expect(sharedParams.get(name)).toBe(value);
+  expect(sharedParams.get("eq")).toBe(rawEquation);
+  await page.locator("#gen-y-max").fill("2");
+  await page.locator("button.btn-history").click();
+  await page.getByRole("dialog", { name: "Search History" }).getByText(rawEquation, { exact: true }).click();
+  await expect(page.locator("#gen-y-max")).toHaveValue("1.10");
+  await expect(page.locator("#gen-y-min")).toHaveValue("1/1");
+  await page.goto(sharedURL);
+  await expect(page.locator("#gen-y-max")).toHaveValue("1.10");
+  await expect(page.locator("#gen-y-min")).toHaveValue("1/1");
+  await expect(page.locator("#gen-n-min")).toHaveValue("-1e20");
+  expect(searches).toHaveLength(1);
+
+  // User adjustments survive equation edits, mode changes and subsequent runs.
+  await page.locator("#gen-y-min").fill("1.02");
+  await page.locator("#gen-y-max").fill("1.08");
+  await page.locator("#gen-eq").fill(normalizedEquation);
+  await page.getByLabel("Search mode", { exact: true }).selectOption("discovery");
+  await expect(page.locator("#gen-y-max")).toHaveAttribute("inputmode", "decimal");
+  await expect(page.locator("#general-y-range-hint")).toBeHidden();
+  await page.getByLabel("Search mode", { exact: true }).selectOption("bounded");
+  await page.locator("#gen-eq").fill(rawEquation);
+  for (let run = 2; run <= 3; run++) {
+    await page.getByRole("button", { name: /Run Search/ }).click();
+    await expect.poll(() => searches.length).toBe(run);
+    await expect(page.locator(".status-area")).toHaveText("Partial results — 0 solutions found.");
+    expect(searches[run - 1].get("y_min")).toBe("1.02");
+    expect(searches[run - 1].get("y_max")).toBe("1.08");
+    await expect(page.locator("#gen-y-min")).toHaveValue("1.02");
+    await expect(page.locator("#gen-y-max")).toHaveValue("1.08");
+  }
+});
+
 for (const missingContract of ["domains", "bounded scope"] as const) {
 test(`General search rejects a solver that does not confirm the requested ${missingContract}`, async ({ page }) => {
   await page.route("**/api/**", async route => {
@@ -306,6 +420,8 @@ for (const outcome of [
     await page.goto("/app");
     await page.getByRole("button", { name: "General Diophantine" }).click();
     await page.locator("#gen-eq").fill("y=n+x");
+    await page.locator("#gen-y-min").fill("-2");
+    await page.locator("#gen-y-max").fill("2");
     await page.getByRole("button", { name: /Run Search/ }).click();
     const label = outcome.complete ? "Finite search scope complete" : "Partial results";
     await expect(page.locator(".status-area")).toHaveText(`${label} — 1 solution found.`);

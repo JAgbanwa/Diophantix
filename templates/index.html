@@ -406,6 +406,11 @@
         <div class="preview-box" id="gen-eq-preview">
           <span class="dim">LaTeX preview loads here…</span>
         </div>
+        <div id="gen-equation-interpretation" class="equation-interpretation" role="note" aria-label="Interpreted equation" hidden>
+          <strong>Interpreted equation</strong>
+          <code id="gen-normalized-equation"></code>
+          <p class="hint">Adjacent denominator factors have been grouped together. Use parentheses to make the intended grouping explicit.</p>
+        </div>
         <!-- LaTeX import panel for general mode -->
         <details class="latex-import" id="gen-latex-import">
           <summary class="latex-import-toggle">&#x2328; Paste LaTeX equation</summary>
@@ -466,7 +471,7 @@
             <option value="bounded">Complete range search</option>
             <option value="discovery">Discovery search</option>
           </select>
-          <p class="hint" id="gen-bounded-help">Every returned value stays inside its inclusive n, x and y interval. Integer scans cover the full intervals. Solved roots have no H cap. Requires a polynomial or rational-polynomial equation.</p>
+          <p class="hint" id="gen-bounded-help">Every returned value stays inside its inclusive n, x and y interval. Bounds accept exact decimals, scientific notation such as 1e20, or fractions such as 11/10. Integer domains scan only integers in the interval. Solved roots have no H cap. Requires a polynomial or rational-polynomial equation.</p>
           <div id="gen-rational-settings" hidden>
             <label class="param-label" for="gen-rational-height">Rational height H</label>
             <input id="gen-rational-height" class="num-input" type="number" min="1" max="250" step="1" value="12" required />
@@ -483,11 +488,11 @@
         <div class="range-group" style="margin-top:10px">
           <div class="range-field">
             <label class="param-label" for="gen-x-min">x&nbsp;min</label>
-            <input id="gen-x-min" class="num-input" type="number" value="-50" />
+            <input id="gen-x-min" class="num-input" type="text" inputmode="decimal" value="-50" />
           </div>
           <div class="range-field">
             <label class="param-label" for="gen-x-max">x&nbsp;max</label>
-            <input id="gen-x-max" class="num-input" type="number" value="50" />
+            <input id="gen-x-max" class="num-input" type="text" inputmode="decimal" value="50" />
           </div>
         </div>
         <!-- All y bounds apply in complete range search. -->
@@ -504,13 +509,14 @@
                 </span>
               </span>
             </label>
-            <input id="gen-y-min" class="num-input" type="number" value="-1000" />
+            <input id="gen-y-min" class="num-input" type="text" inputmode="decimal" value="1" aria-describedby="gen-y-value-help" />
           </div>
           <div class="range-field">
             <label class="param-label" for="gen-y-max">y&nbsp;max</label>
-            <input id="gen-y-max" class="num-input" type="number" value="1000" />
+            <input id="gen-y-max" class="num-input" type="text" inputmode="decimal" value="1.10" aria-describedby="gen-y-value-help" />
           </div>
         </div>
+        <p class="hint" id="gen-y-value-help">The y interval bounds the value of y. From 1 to 1.10 means 1 &#x2264; y &#x2264; 11/10; the numerator and denominator of y may be much larger.</p>
         <p class="hint" style="margin-top:6px">
           n range above still applies — set n&thinsp;min&nbsp;=&nbsp;n&thinsp;max&nbsp;=&nbsp;0
           when the equation has no&nbsp;<em>n</em>.

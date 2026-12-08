@@ -1,11 +1,13 @@
 """Exact search behavior for independently selected coordinate domains."""
 
+import json
 import unittest
 from fractions import Fraction
 from itertools import islice, product
 
 from sympy import symbols
 
+from bounded_search import bounded_search_events
 from rational_search import (
     ExactRationalSearchError,
     build_exact_rational_plan,
@@ -13,6 +15,7 @@ from rational_search import (
     domain_value_count,
     domain_values,
     iter_domain_product,
+    reduced_rationals,
     value_matches_domain,
 )
 
@@ -295,6 +298,152 @@ class FairDomainProductTests(unittest.TestCase):
         values = (range(-10**80, 10**80), ())
         self.assertEqual(domain_product_count(values), 0)
         self.assertEqual(list(iter_domain_product(values)), [])
+
+
+class ExactFractionalBoundsTests(unittest.TestCase):
+    def test_fraction_scans_include_exact_decimal_boundaries(self):
+        lower, upper = Fraction(1), Fraction(11, 10)
+        self.assertEqual(
+            set(reduced_rationals(lower, upper, 11)),
+            {Fraction(1), Fraction(11, 10)},
+        )
+        self.assertEqual(
+            set(domain_values(lower, upper, 11, "rational")),
+            {Fraction(11, 10)},
+        )
+        self.assertEqual(
+            set(reduced_rationals(-upper, -lower, 11)),
+            {Fraction(-11, 10), Fraction(-1)},
+        )
+
+    def test_fractional_boundaries_never_pass_through_float(self):
+        just_below = Fraction(11, 10) - Fraction(1, 10**40)
+        self.assertNotIn(
+            Fraction(11, 10), reduced_rationals(Fraction(1), just_below, 11),
+        )
+        self.assertNotIn(
+            Fraction(-11, 10), reduced_rationals(-just_below, Fraction(-1), 11),
+        )
+
+    def test_integer_domain_uses_exact_ceil_and_floor(self):
+        for lower, upper, expected in (
+            (Fraction(1, 10), Fraction(9, 10), []),
+            (Fraction(-9, 10), Fraction(-1, 10), []),
+            (Fraction(-11, 10), Fraction(-1, 10), [-1]),
+            (Fraction(-21, 10), Fraction(11, 10), [-2, -1, 0, 1]),
+            (Fraction(1), Fraction(1), [1]),
+        ):
+            with self.subTest(lower=lower, upper=upper):
+                values = domain_values(lower, upper, 1, "integer")
+                self.assertEqual(list(values), expected)
+                self.assertEqual(domain_value_count(values), len(expected))
+
+    def test_huge_fractional_endpoints_keep_integer_scans_lazy_and_fair(self):
+        bound = 10**20
+        values = domain_values(-bound + Fraction(1, 10), bound - Fraction(1, 10), 1, "integer")
+        self.assertIsInstance(values, range)
+        self.assertEqual(domain_value_count(values), 2 * bound - 1)
+        self.assertEqual(
+            set(islice(iter_domain_product((values, values)), 9)),
+            set(product(map(Fraction, (-1, 0, 1)), repeat=2)),
+        )
+        positive = domain_values(bound + Fraction(1, 10), bound + Fraction(21, 10), 1, "integer")
+        self.assertEqual(list(positive), [bound + 1, bound + 2])
+
+    def test_bounded_scan_metadata_is_json_serializable_for_fractional_n_bounds(self):
+        events = list(bounded_search_events(
+            y,
+            (n, x, y),
+            {n: (Fraction(1), Fraction(11, 10)), x: (0, 0), y: (0, 0)},
+            {n: "rational", x: "integer", y: "integer"},
+            height=11, solution_limit=10,
+        ))
+        json.dumps(events)
+        start = next(event for event in events if event["type"] == "start")
+        done = next(event for event in events if event["type"] == "done")
+        self.assertEqual(start["n_count"], 1)
+        self.assertEqual(start["n_count_exact"], "1")
+        self.assertIn("n in [1, 11/10]", start["scope"])
+        self.assertTrue(done["complete"])
+        self.assertFalse(done["full_box_complete"])
+        self.assertEqual([
+            (point["n"], point["x"], point["y"])
+            for event in events if event["type"] == "solutions"
+            for point in event["data"]
+        ], [("11/10", "0", "0")])
+
+    def test_huge_fractional_box_streams_json_without_machine_size_overflow(self):
+        bound = 10**20
+        interval = (-bound + Fraction(1, 10), bound - Fraction(1, 10))
+        expression = y**2 - 1 - (
+            36 * n**3 + 54 * n**2 + 27 * n - 58
+        ) / (x * (6 * n + 3 + x)**2)
+        events = list(bounded_search_events(
+            expression, (n, x, y),
+            {n: interval, x: interval, y: (Fraction(1), Fraction(11, 10))},
+            {n: "integer", x: "integer", y: "rational"},
+            height=1, solution_limit=10, coprime_nx=True, timeout_seconds=-1,
+        ))
+        json.dumps(events)
+        start = next(event for event in events if event["type"] == "start")
+        done = next(event for event in events if event["type"] == "done")
+        self.assertEqual(start["candidate_pairs_exact"], str((2 * bound - 1)**2))
+        self.assertEqual(start["n_count_exact"], str(2 * bound - 1))
+        self.assertFalse(done["complete"])
+        self.assertEqual(done["stop_reason"], "time_limit")
+
+    def test_solved_fractional_n_has_no_fractional_scan_count(self):
+        events = list(bounded_search_events(
+            10 * n - 11, (n, x, y),
+            {n: (Fraction(1), Fraction(11, 10)), x: (0, 0), y: (0, 0)},
+            {n: "rational", x: "integer", y: "integer"},
+            height=1, solution_limit=10,
+        ))
+        json.dumps(events)
+        start = next(event for event in events if event["type"] == "start")
+        done = next(event for event in events if event["type"] == "done")
+        self.assertEqual(start["n_count"], 0)
+        self.assertEqual(done["total_solutions"], 1)
+        self.assertTrue(done["full_box_complete"])
+
+    def test_finite_root_includes_upper_fractional_bound_exactly(self):
+        for upper, count in (
+            (Fraction(11, 10), 1),
+            (Fraction(11, 10) - Fraction(1, 10**40), 0),
+        ):
+            with self.subTest(upper=upper):
+                events = list(bounded_search_events(
+                    10 * y - 11 * n - x,
+                    (n, x, y),
+                    {n: (Fraction(9, 10), Fraction(11, 10)), x: (0, 0), y: (1, upper)},
+                    {n: "integer", x: "integer", y: "rational"},
+                    height=1, solution_limit=10,
+                ))
+                json.dumps(events)
+                done = next(event for event in events if event["type"] == "done")
+                self.assertEqual(done["total_solutions"], count)
+                self.assertTrue(done["complete"])
+                self.assertTrue(done["full_box_complete"])
+
+    def test_free_fibers_respect_fractional_endpoints_in_both_domains(self):
+        for domain, interval, height, count, complete_box in (
+            ("rational", (Fraction(1), Fraction(11, 10)), 11, 1, False),
+            ("integer", (Fraction(1, 10), Fraction(9, 10)), 1, 0, True),
+            ("integer", (Fraction(-21, 10), Fraction(-1, 10)), 1, 2, True),
+        ):
+            with self.subTest(domain=domain, interval=interval):
+                events = list(bounded_search_events(
+                    n * y - x,
+                    (n, x, y),
+                    {n: (0, 0), x: (0, 0), y: interval},
+                    {n: "integer", x: "integer", y: domain},
+                    height=height, solution_limit=10,
+                ))
+                json.dumps(events)
+                done = next(event for event in events if event["type"] == "done")
+                self.assertEqual(done["total_solutions"], count)
+                self.assertTrue(done["complete"])
+                self.assertEqual(done["full_box_complete"], complete_box)
 
 
 if __name__ == "__main__":

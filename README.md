@@ -156,6 +156,62 @@ History, shared links, and exported reports retain the selections and search
 coverage. Loading a General example or shared link lets the user review the
 settings before running it.
 
+### Adjustable y interval and exact value bounds
+
+The General Diophantine interface starts with **y minimum = 1** and
+**y maximum = 1.10**. Both endpoints remain editable. Loading an explicit
+example, shared link, or saved search restores its own bounds; editing an
+equation or rerunning a search preserves the user's current bounds.
+
+In Complete range search, bounds constrain the **value of the coordinate**.
+For example, `21/20 = 1.05` lies inside `[1, 1.10]`, regardless of the sizes
+of its numerator and denominator. Decimal endpoints are converted to exact
+rationals: `1.10` is exactly `11/10`, with no binary floating-point rounding.
+All three bounded coordinate intervals accept integers, decimals, fractions,
+and scientific notation such as `-1e20` and `1e20`. Integer domains enumerate
+only integers inside the interval: `[0.1, 2.9]` contains integer candidates
+1 and 2, while `[0.1, 0.9]` contains none. Endpoints are inclusive.
+
+The default positive interval is an adjustable filter, not an assertion that
+all solutions have y in that interval. The coprime example `695/756` above
+is approximately `0.9193`, so finding it requires changing the y interval
+to include that value, such as `[-1, 1]`. Coprimality and the chosen number
+domains continue to apply after filtering by the exact value interval.
+
+General Discovery mode also accepts exact decimal/fraction y endpoints for
+the engines that use a y interval. Its n/x bounds retain their existing integer
+input contract, and its solved-coordinate scope remains the discovery scope
+described below. The default Complete range search enforces all entered bounds.
+
+### Mathematical input and denominator interpretation
+
+The general parser accepts juxtaposition such as `36n`, `x(n+1)`, and
+`(n+1)(x+1)`. A juxtaposed product immediately after `/` is grouped as one
+denominator. For example, the input
+
+```text
+y^2 = 1 + (36n^3 + 54n^2 + 27n - 58)/x(6n+3+x)^2
+```
+
+is interpreted as
+
+```text
+y**2 = 1+(36*n**3+54*n**2+27*n-58)/(x*(6*n+3+x)**2)
+```
+
+The interface shows **Interpreted equation** before searching when this
+denominator grouping is used. It preserves the original input and records the
+interpreted equation in the result metadata and exports. Explicit multiplication
+keeps its existing arithmetic meaning: `1/x*(x+1)` means `(1/x)*(x+1)`, while
+`1/x(x+1)` means `1/(x*(x+1))`. Explicit denominator parentheses remain a clear
+way to specify the intended equation.
+
+`POST /api/normalize-equation` accepts `{"eq": "..."}` and returns
+`normalized_equation` and `input_normalization` without starting a search.
+The solver's `start` and `done` events include the same fields. Malformed input
+produces a structured parse error. Scientific literals stay intact, and original
+denominator poles are preserved through normalization and later cancellation.
+
 Deploy the frontend and backend changes together. The main app requires the
 solver's start event to confirm the requested domains, coprimality, and bounded
 search mode before accepting results, so an older backend cannot silently

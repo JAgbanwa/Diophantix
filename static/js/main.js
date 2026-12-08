@@ -142,6 +142,14 @@ const EXAMPLES = [
     nm: 1, nx: 1024, nd: 1, xm: 2, xx: 32, ym: 1, yx: 10,
     desc: "Find all (n, x, y) with x^y = n. y appears in the exponent \u2014 not polynomial in y \u2014 so the solver uses 3D brute-force. Discovers all perfect squares, cubes, 4th-powers, etc. up to 1024.",
   },
+  {
+    name: "Coprime n, x; 1 ≤ y ≤ 1.10",
+    solverMode: "gen",
+    eq: "y^2 = 1 + (36*n^3 + 54*n^2 + 27*n - 58)/(x*(6*n+3+x)^2)",
+    nm: "-1e20", nx: "1e20", xm: "-1e20", xx: "1e20", ym: "1", yx: "1.10",
+    domains: { n: "integer", x: "integer", y: "rational" }, coprimeNX: true,
+    desc: "Large finite search with integral n and x, gcd(n,x)=1 and rational noninteger y between 1 and 11/10. Load and adjust before running.",
+  },
 ];
 
 
@@ -821,6 +829,9 @@ function startSearch() {
         searchMeta.totalEvals = msg.total_evals || 0;
         searchMeta.strategy   = msg.strategy || "fixed";
         searchMeta.scope      = msg.scope || "";
+        searchMeta.normalizedEquation = msg.normalized_equation;
+        searchMeta.inputNormalization = msg.input_normalization;
+        if (isGen) _showEquationInterpretation(searchMeta.equation, msg.normalized_equation, msg.input_normalization);
         searchMeta.exact      = !!msg.exact;
         searchMeta.candidatePairs = msg.candidate_pairs_exact ?? msg.candidate_pairs ?? msg.total_evals;
         searchMeta.rationalHeightVariables = msg.rational_height_variables || [];
@@ -1069,6 +1080,8 @@ function startSearch() {
         searchMeta.candidatePairs = msg.candidate_pairs_exact ?? msg.candidate_pairs ?? searchMeta.candidatePairs;
         searchMeta.rationalHeightVariables = msg.rational_height_variables || searchMeta.rationalHeightVariables;
         searchMeta.scope = msg.scope || searchMeta.scope;
+        searchMeta.normalizedEquation = msg.normalized_equation ?? searchMeta.normalizedEquation;
+        searchMeta.inputNormalization = msg.input_normalization ?? searchMeta.inputNormalization;
         btnSearch.disabled = false;
         btnStop.disabled   = true;
         if (searchMeta.exhaustive) progressFill.style.width = "100%";
@@ -1234,6 +1247,7 @@ function switchSolverMode(mode) {
     if (nRangeSection)    nRangeSection.style.display    = "";
   }
   clearResults();
+  _syncGeneralDomains();
 }
 
 tabEC.addEventListener("click",  () => switchSolverMode("ec"));
@@ -1271,8 +1285,33 @@ genTab3Var.addEventListener("click", () => switchGenVarMode("3var"));
 
 /* LaTeX preview for general Diophantine equation */
 let genPreviewTimer = null;
+let genNormalizationRequest = null;
+
+function _showEquationInterpretation(input, normalized, note) {
+  if (genEqIn.value.trim() !== input.trim()) return;
+  const box = document.getElementById("gen-equation-interpretation");
+  box.hidden = !(note && typeof normalized === "string");
+  document.getElementById("gen-normalized-equation").textContent = normalized || "";
+}
+
+async function _fetchEquationInterpretation(eq) {
+  if (genNormalizationRequest) genNormalizationRequest.abort();
+  if (!eq.trim()) { _showEquationInterpretation(eq, "", null); return; }
+  const controller = new AbortController();
+  genNormalizationRequest = controller;
+  try {
+    const response = await fetch("/api/normalize-equation", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ eq }), signal: controller.signal,
+    });
+    if (!response.ok) return;
+    const data = await response.json();
+    if (data.ok && !controller.signal.aborted) _showEquationInterpretation(eq, data.normalized_equation, data.input_normalization);
+  } catch { /* Older services may not provide the optional preview. */ }
+}
 
 function renderGenPreview(eq) {
+  _fetchEquationInterpretation(eq);
   if (!eq) {
     genEqPreview.innerHTML = '<span class="dim">LaTeX preview loads here\u2026</span>';
     return;
@@ -1286,6 +1325,7 @@ function renderGenPreview(eq) {
 }
 
 genEqIn.addEventListener("input", () => {
+  document.getElementById("gen-equation-interpretation").hidden = true;
   clearTimeout(genPreviewTimer);
   genPreviewTimer = setTimeout(() => renderGenPreview(genEqIn.value), 400);
 });
@@ -1345,9 +1385,20 @@ function _syncGeneralDomains() {
   document.getElementById("gen-rational-settings").hidden = allInteger;
   document.getElementById("gen-result-cap-section").hidden = !bounded && allInteger;
   document.getElementById("gen-bounded-help").hidden = !bounded;
+  document.getElementById("gen-y-value-help").hidden = !bounded;
   document.getElementById("gen-discovery-help").hidden = bounded || allInteger;
   document.getElementById("gen-integer-engine-help").hidden = bounded || !allInteger;
   if (genYRangeSection) genYRangeSection.style.display = bounded || genVarMode === "3var" ? "" : "none";
+  for (const input of [nMinIn, nMaxIn]) {
+    const exactBounds = currentSolverMode === "gen" && bounded;
+    input.inputMode = exactBounds ? "decimal" : "numeric";
+    if (exactBounds) input.removeAttribute("pattern");
+    else input.setAttribute("pattern", "-?[0-9]+");
+  }
+  for (const input of [genXMinIn, genXMaxIn]) {
+    input.inputMode = bounded ? "decimal" : "numeric";
+  }
+  for (const input of [genYMinIn, genYMaxIn]) input.inputMode = "decimal";
 }
 
 function _restoreGeneralDomains(domains, coprime, height, scope = "bounded", limit = "2000") {
@@ -1897,6 +1948,14 @@ function buildBoundsLines(forLatex) {
   } else {
     lines.push(`${T("bp-equation","Equation:")} ${m.equation}`);
   }
+  if (isG && m.normalizedEquation) {
+    lines.push(forLatex
+      ? `\\textbf{Interpreted equation:} $${m.normalizedEquation.replace(/\*\*/g, "^").replace(/\*/g, " \\cdot ")}$`
+      : `Interpreted equation: ${m.normalizedEquation}`);
+    if (m.inputNormalization) lines.push(forLatex
+      ? `\\textbf{Input interpretation:} ${m.inputNormalization.replace(/([#$%&_{}])/g, "\\$1")}`
+      : `Input interpretation: ${m.inputNormalization}`);
+  }
 
   if (isG && m.genDomains) {
     const labels = { integer: "integers only", rational: "rational non-integers", all: "all rational numbers" };
@@ -2072,11 +2131,11 @@ btnExport.addEventListener("click", () => {
   const { isGen, eqStr } = buildExportMeta();
   const rawEq = isGen ? eqStr : eqStr.replace(/^y[²2]\s*=\s*/i, "");
   const header = isGen
-    ? "n,x,y,equation,n_domain,x_domain,y_domain,coprime_nx,rational_height,search_scope,n_min,n_max,x_min,x_max,y_min,y_max,solution_limit,search_complete,full_box_complete,stop_reason,rational_height_variables,assignments_checked,candidate_pairs\n"
+    ? "n,x,y,equation,n_domain,x_domain,y_domain,coprime_nx,rational_height,search_scope,n_min,n_max,x_min,x_max,y_min,y_max,solution_limit,search_complete,full_box_complete,stop_reason,rational_height_variables,assignments_checked,candidate_pairs,normalized_equation,input_normalization\n"
     : "n,x,y,curve_expr\n";
   const domains = searchMeta.genDomains || { n: "integer", x: "integer", y: "integer" };
   const domainColumns = isGen
-    ? "," + [domains.n, domains.x, domains.y, !!searchMeta.genCoprimeNX, searchMeta.genRationalHeight || "12", searchMeta.genSearchScope || "discovery", searchMeta.nMin, searchMeta.nMax, searchMeta.xMin, searchMeta.xMax, searchMeta.yMin, searchMeta.yMax, searchMeta.genSolutionLimit, searchMeta.exhaustive === true, searchMeta.fullBoxComplete === true, searchMeta.stopReason || "", (searchMeta.rationalHeightVariables || []).join(";"), searchMeta.assignmentsChecked, searchMeta.candidatePairs].map(value => `"${String(value ?? "").replace(/"/g, '""')}"`).join(",")
+    ? "," + [domains.n, domains.x, domains.y, !!searchMeta.genCoprimeNX, searchMeta.genRationalHeight || "12", searchMeta.genSearchScope || "discovery", searchMeta.nMin, searchMeta.nMax, searchMeta.xMin, searchMeta.xMax, searchMeta.yMin, searchMeta.yMax, searchMeta.genSolutionLimit, searchMeta.exhaustive === true, searchMeta.fullBoxComplete === true, searchMeta.stopReason || "", (searchMeta.rationalHeightVariables || []).join(";"), searchMeta.assignmentsChecked, searchMeta.candidatePairs, searchMeta.normalizedEquation, searchMeta.inputNormalization].map(value => `"${String(value ?? "").replace(/"/g, '""')}"`).join(",")
     : "";
   const rows = allSolutions
     .map(({ n, x, y }) => `${n},${x},${y},"${rawEq.replace(/"/g, '""')}"${domainColumns}`)
@@ -2443,6 +2502,7 @@ const GALLERY_AUG = [
   { icon: "∑", category: "Historical",   tags: ["taxicab", "cubes", "1729"] },
   { icon: "⁴", category: "Diophantine",  tags: ["degree 4", "roots"] },
   { icon: "ⁿ", category: "Diophantine",  tags: ["3D", "powers"] },
+  { icon: "ℚ", category: "Diophantine",  tags: ["coprime", "rational y", "exact intervals"] },
 ];
 
 // Build category filter bar
@@ -2515,6 +2575,7 @@ EXAMPLES.forEach((ex, idx) => {
       genYMaxIn.value = ex.yx ?? 1000;
       skipZeroNChk.checked = !!ex.skipZeroN;
       skipZeroXChk.checked = !!ex.skipZeroX;
+      if (ex.domains) _restoreGeneralDomains(ex.domains, ex.coprimeNX, "12", "bounded", "2000");
       renderGenPreview(ex.eq || "");
       document.querySelector(".main-grid").scrollIntoView({ behavior: "smooth" });
       setStatus("Example loaded. Choose the variable domains and click Run Search.", "status-idle");
@@ -2702,6 +2763,7 @@ function restoreFromHistory(entry) {
     if (genYMaxIn) genYMaxIn.value = p.yMax  || "1000";
     _restoreGeneralDomains(p.genDomains, p.genCoprimeNX, p.genRationalHeight, p.genSearchScope || "discovery", p.genSolutionLimit);
     renderGenPreview(genEqIn.value);
+    _showEquationInterpretation(genEqIn.value, p.normalizedEquation, p.inputNormalization);
   } else {
     tabEC && tabEC.click();
     const rawExpr = (p.equation || "").replace(/^y[²2]\s*=\s*/i, "").trim();

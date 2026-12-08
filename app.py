@@ -46,6 +46,11 @@ from rational_search import (
     value_matches_domain,
 )
 from bounded_search import bounded_search_events
+from equation_input import (
+    NormalizedEquation,
+    checked_decimal_literal,
+    normalize_arithmetic_equation,
+)
 from elliptic_engine import (
     fraction_height_bits,
     map_external_elliptic_points,
@@ -184,9 +189,39 @@ def _parse_integer_bound(raw, label: str) -> int:
     return int(value)
 
 
+def _parse_rational_bound(raw, label: str) -> Fraction:
+    """Parse an exact value bound without binary floating-point conversion."""
+    text = str(raw).strip().replace("\u2212", "-").replace("_", "")
+    message = (
+        f"{label} must be an integer, decimal, fraction, or scientific-notation "
+        "number, such as 1, 1.10, 11/10, or 1e20."
+    )
+    if not text or len(text) > 256:
+        raise ValueError(message)
+    if "/" in text:
+        match = re.fullmatch(r"([+-]?\d+)\s*/\s*([+-]?\d+)", text)
+        if match is None:
+            raise ValueError(message)
+        numerator, denominator = map(int, match.groups())
+        if denominator == 0:
+            raise ValueError(f"{label} cannot have a zero denominator.")
+        return Fraction(numerator, denominator)
+    if not re.fullmatch(
+        r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", text
+    ):
+        raise ValueError(message)
+    try:
+        value = checked_decimal_literal(text, max_digits=_MAX_BOUND_DECIMAL_DIGITS)
+    except ValueError as exc:
+        raise ValueError(f"{label}: {exc}") from exc
+    if value == 0:
+        return Fraction(0)
+    return Fraction(value)
+
+
 def _validate_coordinate_bounds(
-    lower: int,
-    upper: int,
+    lower: int | Fraction,
+    upper: int | Fraction,
     coordinate: str,
 ) -> None:
     if lower > upper:
@@ -587,6 +622,48 @@ def _normalize_mixed_math_input(raw: str) -> str:
     return normalized.strip()
 
 
+def normalize_general_equation_input(raw: str) -> NormalizedEquation:
+    """Normalize typed arithmetic and retain any denominator interpretation."""
+    raw = str(raw)
+    if len(raw) > _MAX_MATH_INPUT_LENGTH:
+        raise ValueError("Equation too long (max 5,000 characters).")
+    raw = _normalize_mixed_math_input(raw)
+    if _FORBIDDEN.search(raw):
+        raise ValueError("Equation contains a forbidden keyword.")
+    normalized = normalize_arithmetic_equation(raw)
+    if len(normalized.equation) > _MAX_MATH_INPUT_LENGTH:
+        raise ValueError("Equation too long after expanding multiplication (max 5,000 characters).")
+    return normalized
+
+
+def _parse_normalized_general_eq(raw: str, *, preserve_structure: bool = False):
+    """Parse syntax already normalized by normalize_general_equation_input."""
+    parse_options = {
+        "locals": {"n": n_sym, "x": x_sym, "y": y_sym},
+        "evaluate": not preserve_structure,
+        "rational": preserve_structure,
+    }
+    try:
+        if "=" in raw:
+            left, right = raw.split("=", 1)
+            lhs = sympify(left, **parse_options)
+            rhs = sympify(right, **parse_options)
+            if preserve_structure:
+                from sympy import Add, Mul  # noqa: PLC0415
+
+                expr = Add(lhs, Mul(-1, rhs, evaluate=False), evaluate=False)
+            else:
+                expr = lhs - rhs
+        else:
+            expr = sympify(raw, **parse_options)
+        bad = expr.free_symbols - {n_sym, x_sym, y_sym}
+    except (SympifyError, TypeError, SyntaxError, ValueError, AttributeError, RecursionError) as exc:
+        raise ValueError(f"Cannot parse equation: {exc}") from exc
+    if bad:
+        raise ValueError(f"Unknown symbol(s): {', '.join(str(s) for s in bad)}")
+    return expr
+
+
 def parse_general_eq(raw: str, *, preserve_structure: bool = False):
     """
     Parse a full Diophantine equation such as 'y**3 - y = x**4 - 2*x - 2'
@@ -596,42 +673,10 @@ def parse_general_eq(raw: str, *, preserve_structure: bool = False):
     still be excluded, and parses decimal literals as exact rationals.
     Allowed symbols: n, x, y.
     """
-    if len(str(raw)) > _MAX_MATH_INPUT_LENGTH:
-        raise ValueError("Equation too long (max 5,000 characters).")
-    raw = _normalize_mixed_math_input(raw).replace("^", "**")
-    # Implicit multiplication: 2x → 2*x, 3y → 3*y, 2(x+1) → 2*(x+1)
-    raw = re.sub(r'(\d)([A-Za-z(])', r'\1*\2', raw)
-    if len(raw) > _MAX_MATH_INPUT_LENGTH:
-        raise ValueError("Equation too long (max 5,000 characters).")
-    if _FORBIDDEN.search(raw):
-        raise ValueError("Equation contains a forbidden keyword.")
-    parse_options = {
-        "locals": {"n": n_sym, "x": x_sym, "y": y_sym},
-        "evaluate": not preserve_structure,
-        "rational": preserve_structure,
-    }
-    if "=" in raw:
-        left, right = raw.split("=", 1)
-        try:
-            lhs = sympify(left, **parse_options)
-            rhs = sympify(right, **parse_options)
-            if preserve_structure:
-                from sympy import Add, Mul  # noqa: PLC0415
-
-                expr = Add(lhs, Mul(-1, rhs, evaluate=False), evaluate=False)
-            else:
-                expr = lhs - rhs
-        except SympifyError as exc:
-            raise ValueError(f"Cannot parse equation: {exc}") from exc
-    else:
-        try:
-            expr = sympify(raw, **parse_options)
-        except SympifyError as exc:
-            raise ValueError(f"Cannot parse expression: {exc}") from exc
-    bad = expr.free_symbols - {n_sym, x_sym, y_sym}
-    if bad:
-        raise ValueError(f"Unknown symbol(s): {', '.join(str(s) for s in bad)}")
-    return expr
+    normalized = normalize_general_equation_input(raw)
+    return _parse_normalized_general_eq(
+        normalized.equation, preserve_structure=preserve_structure,
+    )
 
 
 # ── Big-integer helpers ───────────────────────────────────────────────────────
@@ -903,6 +948,24 @@ def api_latex():
         return {"ok": True, "latex": sym_latex(expr)}
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
+
+
+@app.route("/api/normalize-equation", methods=["POST"])
+def api_normalize_equation():
+    """Preview the exact equation interpretation without starting a search."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "Provide an equation in the eq field."}), 400
+    try:
+        normalized = normalize_general_equation_input(data.get("eq", ""))
+        _parse_normalized_general_eq(normalized.equation, preserve_structure=True)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({
+        "ok": True,
+        "normalized_equation": normalized.equation,
+        "input_normalization": normalized.note,
+    })
 
 
 @app.route("/api/demographics/track", methods=["POST"])
@@ -1958,27 +2021,31 @@ def api_diophantine():  # noqa: C901
     """
     eq_str = request.args.get("eq", "").strip()
     try:
-        x_min = _parse_integer_bound(
+        search_scope = request.args.get("search_scope", "discovery").strip().lower()
+        if search_scope not in {"bounded", "discovery"}:
+            raise ValueError("search_scope must be bounded or discovery.")
+        parse_bound = _parse_rational_bound if search_scope == "bounded" else _parse_integer_bound
+        x_min = parse_bound(
             request.args.get("x_min", -50),
             "x minimum",
         )
-        x_max = _parse_integer_bound(
+        x_max = parse_bound(
             request.args.get("x_max", 50),
             "x maximum",
         )
-        y_min = _parse_integer_bound(
-            request.args.get("y_min", -100),
+        y_min = _parse_rational_bound(
+            request.args.get("y_min", "1" if search_scope == "bounded" else "-100"),
             "y minimum",
         )
-        y_max = _parse_integer_bound(
-            request.args.get("y_max", 100),
+        y_max = _parse_rational_bound(
+            request.args.get("y_max", "1.10" if search_scope == "bounded" else "100"),
             "y maximum",
         )
-        n_min = _parse_integer_bound(
+        n_min = parse_bound(
             request.args.get("n_min", 0),
             "n minimum",
         )
-        n_max = _parse_integer_bound(
+        n_max = parse_bound(
             request.args.get("n_max", 0),
             "n maximum",
         )
@@ -1986,9 +2053,6 @@ def api_diophantine():  # noqa: C901
         skip_zero_n = request.args.get("skip_zero_n", "") == "1"
         skip_zero_x = request.args.get("skip_zero_x", "") == "1"
         point_type = request.args.get("point_type", "integer").strip().lower()
-        search_scope = request.args.get("search_scope", "discovery").strip().lower()
-        if search_scope not in {"bounded", "discovery"}:
-            raise ValueError("search_scope must be bounded or discovery.")
         explicit_domains = any(
             f"{variable}_domain" in request.args
             for variable in (n_sym, x_sym, y_sym)
@@ -2067,8 +2131,11 @@ def api_diophantine():  # noqa: C901
     except (ValueError, TypeError) as exc:
         return _sse_error_response(str(exc))
 
+    input_info: dict = {}
+
     def sse(obj: dict) -> str:
         if obj.get("type") in {"start", "done"}:
+            obj.update(input_info)
             obj["search_scope"] = search_scope
             obj["variable_domains"] = (
                 {str(variable): domain for variable, domain in variable_domains.items()}
@@ -2104,7 +2171,14 @@ def api_diophantine():  # noqa: C901
 
         # ── Parse equation ───────────────────────────────────────────────────
         try:
-            expr = parse_general_eq(eq_str, preserve_structure=search_scope == "bounded")
+            normalized = normalize_general_equation_input(eq_str)
+            input_info.update({
+                "normalized_equation": normalized.equation,
+                "input_normalization": normalized.note,
+            })
+            expr = _parse_normalized_general_eq(
+                normalized.equation, preserve_structure=search_scope == "bounded",
+            )
         except ValueError as exc:
             yield sse({"type": "error", "message": str(exc)})
             return
@@ -3138,7 +3212,8 @@ def api_diophantine():  # noqa: C901
 
         n_count = len(n_raw)
         x_count = x_max - x_min + 1
-        y_count = (y_max - y_min + 1) if strategy == "brute3" else 0
+        integer_y_min, integer_y_max = math.ceil(y_min), math.floor(y_max)
+        y_count = max(0, integer_y_max - integer_y_min + 1) if strategy == "brute3" else 0
 
         total_evals = n_count * x_count * y_count if strategy == "brute3" \
             else n_count * x_count
@@ -3340,7 +3415,7 @@ def api_diophantine():  # noqa: C901
         # STRATEGY: brute3 — vectorised 3D brute-force over (n, x, y)
         # ══════════════════════════════════════════════════════════════════════
         elif strategy == "brute3":
-            y_arr_int = np.arange(y_min, y_max + 1, dtype=np.int64)
+            y_arr_int = np.arange(integer_y_min, integer_y_max + 1, dtype=np.int64)
             y_arr_flt = y_arr_int.astype(float)
 
             for idx, (n_raw_val, n_disp) in enumerate(n_raw):

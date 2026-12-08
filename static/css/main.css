@@ -559,6 +559,15 @@ tbody td:first-child { color: var(--text-dim); font-size: .78rem; }
   line-height: 1.5;
   margin-bottom: 12px;
 }
+.equation-interpretation {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  margin-top: 8px;
+  font-size: .8rem;
+}
+.equation-interpretation strong { display: block; margin-bottom: 6px; }
+.equation-interpretation code { overflow-wrap: anywhere; white-space: pre-wrap; }
 
 .warning-banner {
   background: rgba(210,153,34,.12);

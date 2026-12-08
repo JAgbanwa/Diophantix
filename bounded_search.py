@@ -25,6 +25,7 @@ from rational_search import (
     _compile_rational_polynomial,
     build_exact_rational_plan,
     domain_product_count,
+    domain_value_count,
     domain_values,
     format_fraction,
     iter_domain_product,
@@ -35,7 +36,7 @@ from rational_search import (
 def bounded_search_events(
     expression,
     variables: Sequence[Symbol],
-    bounds: Mapping[Symbol, tuple[int, int]],
+    bounds: Mapping[Symbol, tuple[Fraction | int, Fraction | int]],
     variable_domains: Mapping[Symbol, str],
     *,
     height: int,
@@ -103,6 +104,10 @@ def bounded_search_events(
         candidate_count = (
             domain_product_count(scan_values) if not constant_nonzero else 0
         )
+        n_count = (
+            domain_value_count(scan_values[scan_variables.index(n_variable)])
+            if not constant_nonzero and n_variable in scan_variables else 0
+        )
         # A denominator can vanish identically on a fiber. Detect this before
         # enumerating a free solved coordinate or claiming a rational family.
         fiber_denominators = tuple(
@@ -130,6 +135,8 @@ def bounded_search_events(
         candidate_count if candidate_count.bit_length() <= 13_000
         else candidate_count_text
     )
+    n_count_text = format(Decimal(n_count), "f")
+    n_count_json = n_count if n_count.bit_length() <= 13_000 else n_count_text
     height_variables = {
         variable for variable in scan_variables
         if variable_domains[variable] != "integer"
@@ -251,7 +258,8 @@ def bounded_search_events(
     yield {
         **metadata(),
         "type": "start",
-        "n_count": bounds[n_variable][1] - bounds[n_variable][0] + 1,
+        "n_count": n_count_json,
+        "n_count_exact": n_count_text,
         "x_count": candidate_count_json,
         "y_count": 0,
         "total_evals": candidate_count_json,
