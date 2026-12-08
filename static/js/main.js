@@ -1400,6 +1400,44 @@ function buildDiophURL() {
   return "/api/diophantine?" + p.toString();
 }
 
+// Reuse the solver's exact string parameters: legacy share links use different
+// names (nm/xm/ym), which the current app intentionally does not interpret.
+function _continuousSearchParams() {
+  const params = new URLSearchParams(buildDiophURL().split("?")[1]);
+  params.set("search_scope", "bounded");
+  return params;
+}
+
+function _updateContinuousSearchLink() {
+  const link = document.getElementById("gen-continuous-app");
+  if (!link) return;
+  const params = _continuousSearchParams();
+  params.set("resumable", "1");
+  // A local Flask /app is this classic page too; use the hosted modern app.
+  link.href = "https://www.diophantix.com/app?" + params.toString();
+}
+
+(function _initContinuousSearchLinks() {
+  const link = document.getElementById("gen-continuous-app");
+  if (link) link.addEventListener("click", _updateContinuousSearchLink);
+  for (const element of [genInputs, nMinIn, nMaxIn, skipZeroNChk, skipZeroXChk]) {
+    element.addEventListener("input", _updateContinuousSearchLink);
+    element.addEventListener("change", _updateContinuousSearchLink);
+  }
+  const download = document.getElementById("gen-worker-settings");
+  if (download) download.addEventListener("click", () => {
+    const config = { version: 1, query: Object.fromEntries(_continuousSearchParams()) };
+    const blob = new Blob([JSON.stringify(config, null, 2) + "\n"], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "diophantix-worker-settings.json";
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  _updateContinuousSearchLink();
+})();
+
 function _generalDomains() {
   return Object.fromEntries(Object.entries(genDomainInputs).map(([name, input]) => [name, input.value]));
 }
@@ -1422,6 +1460,7 @@ function _syncGeneralDomains() {
   document.getElementById("gen-rational-settings").hidden = allInteger;
   document.getElementById("gen-result-cap-section").hidden = !bounded && allInteger;
   document.getElementById("gen-bounded-help").hidden = !bounded;
+  document.getElementById("gen-continuous-help").hidden = !bounded;
   document.getElementById("gen-y-value-help").hidden = !bounded;
   document.getElementById("gen-discovery-help").hidden = bounded || allInteger;
   document.getElementById("gen-integer-engine-help").hidden = bounded || !allInteger;

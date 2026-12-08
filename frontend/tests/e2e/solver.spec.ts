@@ -70,6 +70,7 @@ test("EXACT MAP opens the verified forward and inverse formulas", async ({
 
   await page.goto("/app");
   await page.getByRole("button", { name: "General Diophantine" }).click();
+  await page.getByRole("checkbox", { name: "Continue automatically and save progress" }).uncheck();
   await page.getByLabel("Search mode", { exact: true }).selectOption("discovery");
   await page.getByRole("button", { name: /Run Search/ }).click();
 
@@ -122,6 +123,7 @@ test("General search sends per-variable domains and preserves them in history an
 
   await page.goto("/app");
   await page.getByRole("button", { name: "General Diophantine" }).click();
+  await page.getByRole("checkbox", { name: "Continue automatically and save progress" }).uncheck();
   const equation = "y^2 = 1 + (36*n^3 + 54*n^2 + 27*n - 58)/(x*(6*n+3+x)^2)";
   await page.locator("#gen-eq").fill(equation);
   const nDomain = page.getByLabel("n domain", { exact: true });
@@ -225,6 +227,7 @@ test("Shared General search defaults to complete ranges and exposes the cap for 
   });
   const params = new URLSearchParams({ eq: "n+x=0", n_domain: "integer", x_domain: "integer", y_domain: "integer", coprime_nx: "1" });
   await page.goto(`/app?${params}`);
+  await page.getByRole("checkbox", { name: "Continue automatically and save progress" }).uncheck();
   await expect(page.getByLabel("n domain", { exact: true })).toHaveValue("integer");
   await expect(page.getByLabel("x domain", { exact: true })).toHaveValue("integer");
   await expect(page.getByLabel("y domain", { exact: true })).toHaveValue("integer");
@@ -276,6 +279,7 @@ test("General search preserves exact decimal, scientific and fraction bounds and
 
   await page.goto("/app");
   await page.getByRole("button", { name: "General Diophantine" }).click();
+  await page.getByRole("checkbox", { name: "Continue automatically and save progress" }).uncheck();
   await expect(page.locator("#gen-y-min")).toHaveValue("1");
   await expect(page.locator("#gen-y-max")).toHaveValue("1.10");
   await page.locator(".examples-accordion > summary").click();
@@ -377,6 +381,7 @@ test(`General search rejects a solver that does not confirm the requested ${miss
   });
   await page.goto("/app");
   await page.getByRole("button", { name: "General Diophantine" }).click();
+  await page.getByRole("checkbox", { name: "Continue automatically and save progress" }).uncheck();
   await page.getByLabel("n domain", { exact: true }).selectOption("integer");
   await page.getByLabel("x domain", { exact: true }).selectOption("integer");
   await page.getByLabel("y domain", { exact: true }).selectOption("rational");
@@ -419,6 +424,7 @@ for (const outcome of [
     });
     await page.goto("/app");
     await page.getByRole("button", { name: "General Diophantine" }).click();
+  await page.getByRole("checkbox", { name: "Continue automatically and save progress" }).uncheck();
     await page.locator("#gen-eq").fill("y=n+x");
     await page.locator("#gen-y-min").fill("-2");
     await page.locator("#gen-y-max").fill("2");

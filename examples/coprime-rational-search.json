@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "query": {
+    "eq": "y^2 = 1 + (36n^3 + 54n^2 + 27n - 58)/x(6n+3+x)^2",
+    "search_scope": "bounded",
+    "n_min": "-100000000000000000000",
+    "n_max": "100000000000000000000",
+    "x_min": "-100000000000000000000",
+    "x_max": "100000000000000000000",
+    "y_min": "1",
+    "y_max": "1.10",
+    "n_domain": "integer",
+    "x_domain": "integer",
+    "y_domain": "rational",
+    "coprime_nx": "1",
+    "rational_height": "12",
+    "solution_limit": "2000"
+  }
+}

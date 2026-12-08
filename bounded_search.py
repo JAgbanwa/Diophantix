@@ -12,13 +12,17 @@ scope; ``full_box_complete`` additionally rules out rational-height omissions.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
+import re
 import time
 from decimal import Decimal
 from fractions import Fraction
 from math import gcd
 from typing import Iterator, Mapping, Sequence
 
-from sympy import Function, Poly, Pow, QQ, Symbol, cancel
+from sympy import Function, Poly, Pow, QQ, Symbol, cancel, srepr
 
 from rational_search import (
     ExactRationalSearchError,
@@ -31,6 +35,87 @@ from rational_search import (
     iter_domain_product,
     value_matches_domain,
 )
+
+
+CURSOR_VERSION = 1
+_MAX_CURSOR_LENGTH = 32_768
+_CURSOR_INTEGER = re.compile(r"(?:0|[1-9][0-9]*)\Z")
+
+
+class _SearchTimeLimit(Exception):
+    """Cooperative budget boundary, distinct from an evaluator failure."""
+
+
+def _integer_text(value: int) -> str:
+    """Serialize exact positions even beyond Python's decimal string limit."""
+    return format(Decimal(value), "f")
+
+
+def _json_integer(value: int) -> int | str:
+    return value if value.bit_length() <= 13_000 else _integer_text(value)
+
+
+def _search_fingerprint(expression, variables, bounds, variable_domains, *, height,
+                        coprime_nx, skip_zero_n, skip_zero_x) -> str:
+    # The original expression retains denominator holes that cancel() removes.
+    # Bump CURSOR_VERSION whenever search/root ordering or admissibility changes.
+    payload = {
+        "version": CURSOR_VERSION,
+        "expression": srepr(expression),
+        "variables": [srepr(variable) for variable in variables],
+        "bounds": [
+            [format_fraction(Fraction(value)) for value in bounds[variable]]
+            for variable in variables
+        ],
+        "domains": [variable_domains[variable] for variable in variables],
+        "height": height,
+        "coprime_nx": bool(coprime_nx),
+        "skip_zero_n": bool(skip_zero_n),
+        "skip_zero_x": bool(skip_zero_x),
+    }
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode("ascii")).hexdigest()
+
+
+def _encode_cursor(fingerprint: str, assignment: int, root: int) -> str:
+    payload = json.dumps({
+        "v": CURSOR_VERSION, "id": fingerprint,
+        "a": _integer_text(assignment), "r": _integer_text(root),
+    }, separators=(",", ":")).encode("ascii")
+    return base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
+
+
+def _decode_cursor(cursor: str, fingerprint: str, candidate_count: int) -> tuple[int, int]:
+    try:
+        if (
+            not isinstance(cursor, str) or not cursor
+            or len(cursor) > _MAX_CURSOR_LENGTH
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", cursor)
+        ):
+            raise ValueError
+        payload = json.loads(base64.b64decode(
+            cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True,
+        ))
+        if (
+            not isinstance(payload, dict) or set(payload) != {"v", "id", "a", "r"}
+            or type(payload["v"]) is not int or payload["v"] != CURSOR_VERSION
+            or payload["id"] != fingerprint
+            or not all(isinstance(payload[key], str) and _CURSOR_INTEGER.fullmatch(payload[key])
+                       for key in ("a", "r"))
+        ):
+            raise ValueError
+        # Decimal -> int avoids Python's global decimal parsing limit without
+        # changing that process-wide safety setting. The token size is bounded.
+        assignment, root = (int(Decimal(payload[key])) for key in ("a", "r"))
+        if assignment > candidate_count or (assignment == candidate_count and root):
+            raise ValueError
+        return assignment, root
+    except (ValueError, TypeError, UnicodeError, KeyError) as exc:
+        raise ExactRationalSearchError(
+            "Invalid or incompatible resume cursor. Resume with the same equation, "
+            "intervals, domains, height, and constraints, or start a new search."
+        ) from exc
 
 
 def bounded_search_events(
@@ -46,11 +131,33 @@ def bounded_search_events(
     skip_zero_x: bool = False,
     timeout_seconds: float = 245,
     heartbeat_seconds: float = 5,
+    resumable: bool = False,
+    resume_cursor: str | None = None,
+    assignment_limit: int | None = None,
 ) -> Iterator[dict]:
-    """Stream a bounded search, preserving exact coverage and stop reasons."""
+    """Stream an exact search, optionally as one resumable, bounded-work chunk.
+
+    In resumable mode timeout, solution and assignment budgets end only this
+    chunk. Its ``next_cursor`` identifies the next unexamined root/assignment.
+    Cursors bind input and ordering, but are not signed attestations of work:
+    ``assignments_checked_exact`` is the claimed position, and a suffix request
+    never asserts full coverage. A client must commit each chunk's rows and
+    cursor atomically, then validate a contiguous chain from the origin before
+    reporting the whole scope complete. Results/counts other than assignment
+    positions are local to the current chunk.
+    """
     started = time.monotonic()
     n_variable, x_variable, _ = variables
     try:
+        if resume_cursor is not None and not resumable:
+            raise ExactRationalSearchError("A resume cursor requires resumable search mode.")
+        if assignment_limit is not None and (
+            not isinstance(assignment_limit, int) or isinstance(assignment_limit, bool)
+            or assignment_limit < 1
+        ):
+            raise ExactRationalSearchError("Assignment batch size must be a positive integer.")
+        if solution_limit < 1:
+            raise ExactRationalSearchError("Solution batch size must be a positive integer.")
         # Reject operations outside Q(n,x,y), even if cancellation could hide
         # them. The discovery engine retains its broader integer input syntax.
         if expression.atoms(Function) or any(
@@ -117,6 +224,14 @@ def bounded_search_events(
             )
             for guard in denominator_expressions
         ) if solve_variable is not None else ()
+        fingerprint = _search_fingerprint(
+            expression, variables, bounds, variable_domains, height=height,
+            coprime_nx=coprime_nx, skip_zero_n=skip_zero_n, skip_zero_x=skip_zero_x,
+        ) if resumable else None
+        start_assignment, start_root = (
+            _decode_cursor(resume_cursor, fingerprint, candidate_count)
+            if resume_cursor is not None else (0, 0)
+        )
     except Exception as exc:  # noqa: BLE001
         yield {
             "type": "error",
@@ -130,19 +245,17 @@ def bounded_search_events(
     # Browsers cannot represent large integer counts exactly as JSON numbers.
     # Decimal's integer conversion also avoids Python's decimal-string limit
     # when the product of two valid coordinate ranges exceeds that limit.
-    candidate_count_text = format(Decimal(candidate_count), "f")
-    candidate_count_json = (
-        candidate_count if candidate_count.bit_length() <= 13_000
-        else candidate_count_text
-    )
-    n_count_text = format(Decimal(n_count), "f")
-    n_count_json = n_count if n_count.bit_length() <= 13_000 else n_count_text
+    candidate_count_text = _integer_text(candidate_count)
+    candidate_count_json = _json_integer(candidate_count)
+    n_count_text = _integer_text(n_count)
+    n_count_json = _json_integer(n_count)
     height_variables = {
         variable for variable in scan_variables
         if variable_domains[variable] != "integer"
     } if not constant_nonzero else set()
     free_solved_coordinate = False
-    assignments_checked = 0
+    assignments_checked = start_assignment
+    root_offset = start_root
     solutions_found = 0
     infinite_fibers = 0
     n_seen: set[str] = set()
@@ -203,17 +316,17 @@ def bounded_search_events(
         return scope
 
     def metadata() -> dict:
-        return {
+        event = {
             "strategy": "exact_bounded",
             "search_scope": "bounded",
             "solve_variable": str(solve_variable) if solve_variable is not None else None,
             "projection_variables": [str(solve_variable)] if solve_variable is not None else [],
             "candidate_pairs": candidate_count_json,
             "candidate_pairs_exact": candidate_count_text,
-            "candidate_pairs_checked": assignments_checked,
-            "candidate_pairs_checked_exact": str(assignments_checked),
-            "assignments_checked": assignments_checked,
-            "assignments_checked_exact": str(assignments_checked),
+            "candidate_pairs_checked": _json_integer(assignments_checked),
+            "candidate_pairs_checked_exact": _integer_text(assignments_checked),
+            "assignments_checked": _json_integer(assignments_checked),
+            "assignments_checked_exact": _integer_text(assignments_checked),
             "rational_height": height,
             "rational_height_variables": [
                 str(variable) for variable in variables if variable in height_variables
@@ -225,8 +338,22 @@ def bounded_search_events(
             "time_limit_seconds": timeout_seconds,
             "global_complete": False,
         }
+        if resumable:
+            event.update({
+                "resumable": True,
+                "cursor_version": CURSOR_VERSION,
+                "chunk_start_cursor": resume_cursor,
+                "chunk_start_assignment_exact": _integer_text(start_assignment),
+                "chunk_assignments_checked_exact": _integer_text(assignments_checked - start_assignment),
+                "coverage_from_origin": start_assignment == 0 and start_root == 0,
+                "assignment_limit": assignment_limit,
+            })
+        return event
 
-    def done(complete: bool, reason: str | None = None) -> dict:
+    def done(scope_exhausted: bool, reason: str | None = None) -> dict:
+        complete = scope_exhausted and (
+            not resumable or (start_assignment == 0 and start_root == 0)
+        )
         event = {
             **metadata(),
             "type": "done",
@@ -237,13 +364,23 @@ def bounded_search_events(
             "infinite_fibers": infinite_fibers,
             "free_solved_coordinate": free_solved_coordinate,
         }
+        if resumable:
+            event.update({
+                "scope_exhausted": scope_exhausted,
+                "chunk_solutions": solutions_found,
+                "chunk_made_progress": (
+                    assignments_checked > start_assignment or root_offset > start_root
+                ),
+                "next_cursor": _encode_cursor(fingerprint, assignments_checked, root_offset)
+                if reason in {"chunk_time", "chunk_results", "chunk_assignments"} else None,
+            })
         if reason is not None:
             event["stop_reason"] = reason
         return event
 
     def check_time() -> None:
         if time.monotonic() - started >= timeout_seconds:
-            raise TimeoutError
+            raise _SearchTimeLimit
 
     def assignment_allowed(assignment) -> bool:
         if skip_zero_n and assignment.get(n_variable) == 0:
@@ -267,7 +404,17 @@ def bounded_search_events(
         "rational_denominator": any(guard.free_symbols for guard in denominator_expressions),
         "polynomial_degree": plan.polynomial_degree if plan is not None else 0,
     }
-    if candidate_count > 5_000_000:
+    if candidate_count > 5_000_000 and resumable and resume_cursor is None:
+        yield {
+            "type": "info",
+            "message": (
+                f"This finite scope contains {format(Decimal(candidate_count), ',f')} assignments. "
+                "Small coordinates on every axis are searched first. Continuous searches "
+                "continue in saved batches without an overall time or result cap; completing "
+                "the entire scope still depends on the work required."
+            ),
+        }
+    elif candidate_count > 5_000_000 and not resumable:
         yield {
             "type": "warning",
             "message": (
@@ -282,7 +429,7 @@ def bounded_search_events(
         return
 
     try:
-        for values in iter_domain_product(scan_values):
+        for values in iter_domain_product(scan_values, start_index=start_assignment):
             check_time()
             assignment = dict(zip(scan_variables, values))
             if assignment_allowed(assignment):
@@ -297,18 +444,35 @@ def bounded_search_events(
                     if plan is not None else ([None], False)
                 )
                 if infinite:
-                    infinite_fibers += 1
+                    # The height restriction is reported in every chunk that
+                    # visits this fiber, including resumed root offsets.
                     free_solved_coordinate = True
                     if variable_domains[solve_variable] != "integer":
                         height_variables.add(solve_variable)
+                    free_values = domain_values(
+                        *bounds[solve_variable], height, variable_domains[solve_variable],
+                    )
+                    root_count = domain_value_count(free_values)
                     roots = (
-                        item[0] for item in iter_domain_product((domain_values(
-                            *bounds[solve_variable], height, variable_domains[solve_variable],
-                        ),))
+                        item[0] for item in iter_domain_product(
+                            (free_values,), start_index=root_offset,
+                        )
+                    )
+                else:
+                    root_count = len(roots)
+                    roots = roots[root_offset:]
+                if root_offset and root_offset >= root_count:
+                    raise ExactRationalSearchError(
+                        "Resume cursor root offset is outside this assignment."
                     )
 
-                for root in roots:
+                for root_index, root in enumerate(roots, root_offset):
                     check_time()
+                    # Count a split fiber once, when its first root is actually
+                    # examined, so a no-progress timeout does not double-count
+                    # it when resumed. Empty free domains are counted below.
+                    if infinite and root_index == 0:
+                        infinite_fibers += 1
                     # A free integer coordinate can contain arbitrarily many
                     # values even in one projection assignment. Excluded roots
                     # must not suppress live progress or proxy keepalives.
@@ -320,12 +484,16 @@ def bounded_search_events(
                             "type": "progress",
                             "pct": min(99.9, (1000 * assignments_checked // candidate_count) / 10),
                             "solutions": solutions_found,
-                            "assignments_checked": assignments_checked,
+                            "assignments_checked": _json_integer(assignments_checked),
                             "candidate_pairs": candidate_count_json,
                             "candidate_pairs_exact": candidate_count_text,
-                            "assignments_checked_exact": str(assignments_checked),
+                            "assignments_checked_exact": _integer_text(assignments_checked),
                         }
                         last_progress = time.monotonic()
+                    # All rejection paths below have examined this root. A
+                    # time check occurs only before examination; resumable
+                    # cursors therefore point to the next unexamined root.
+                    root_offset = root_index + 1
                     point = dict(assignment)
                     if solve_variable is not None:
                         lower, upper = bounds[solve_variable]
@@ -364,10 +532,23 @@ def bounded_search_events(
                     if solutions_found >= solution_limit:
                         if batch:
                             yield {"type": "solutions", "data": batch}
-                        yield done(False, "solution_limit")
+                        if resumable and root_offset == root_count:
+                            assignments_checked += 1
+                            root_offset = 0
+                        if resumable and assignments_checked == candidate_count:
+                            yield done(True)
+                        else:
+                            yield done(False, "chunk_results" if resumable else "solution_limit")
                         return
+                if infinite and root_count == 0:
+                    infinite_fibers += 1
+            elif root_offset:
+                raise ExactRationalSearchError(
+                    "Resume cursor root offset is outside an excluded assignment."
+                )
 
             assignments_checked += 1
+            root_offset = 0
             now = time.monotonic()
             if (
                 assignments_checked % progress_step == 0
@@ -381,18 +562,30 @@ def bounded_search_events(
                     "pct": min(99.9, (1000 * assignments_checked // candidate_count) / 10),
                     "n": format_fraction(assignment.get(n_variable, Fraction(0))),
                     "solutions": solutions_found,
-                    "assignments_checked": assignments_checked,
+                    "assignments_checked": _json_integer(assignments_checked),
                     "candidate_pairs": candidate_count_json,
                     "candidate_pairs_exact": candidate_count_text,
-                    "assignments_checked_exact": str(assignments_checked),
+                    "assignments_checked_exact": _integer_text(assignments_checked),
                 }
                 last_progress = now
-        check_time()
+            if (
+                resumable and assignment_limit is not None
+                and assignments_checked - start_assignment >= assignment_limit
+                and assignments_checked < candidate_count
+            ):
+                if batch:
+                    yield {"type": "solutions", "data": batch}
+                yield done(False, "chunk_assignments")
+                return
+        # A completed resumable chunk wins over a budget reached on its final
+        # assignment. There is no remaining work to continue in that case.
+        if not resumable:
+            check_time()
     except Exception as exc:  # noqa: BLE001
         if batch:
             yield {"type": "solutions", "data": batch}
-        if isinstance(exc, TimeoutError):
-            yield done(False, "time_limit")
+        if isinstance(exc, _SearchTimeLimit):
+            yield done(False, "chunk_time" if resumable else "time_limit")
         else:
             yield {
                 "type": "warning",

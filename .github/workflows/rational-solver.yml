@@ -7,6 +7,8 @@ on:
       - "eq171_family.py"
       - "rational_search.py"
       - "bounded_search.py"
+      - "search_runner.py"
+      - "examples/*search*.json"
       - "equation_input.py"
       - "elliptic_engine.py"
       - "sage_bridge.py"
@@ -15,6 +17,9 @@ on:
       - "tests/**"
       - "requirements.txt"
       - "frontend/src/app/app/**"
+      - "frontend/src/lib/continuous-search*"
+      - "frontend/src/components/ContinuousSearchPanel.tsx"
+      - "frontend/tests/e2e/**"
       - "static/js/main.js"
       - "templates/index.html"
       - ".github/workflows/rational-solver.yml"
@@ -25,6 +30,8 @@ on:
       - "eq171_family.py"
       - "rational_search.py"
       - "bounded_search.py"
+      - "search_runner.py"
+      - "examples/*search*.json"
       - "equation_input.py"
       - "elliptic_engine.py"
       - "sage_bridge.py"
@@ -33,6 +40,9 @@ on:
       - "tests/**"
       - "requirements.txt"
       - "frontend/src/app/app/**"
+      - "frontend/src/lib/continuous-search*"
+      - "frontend/src/components/ContinuousSearchPanel.tsx"
+      - "frontend/tests/e2e/**"
       - "static/js/main.js"
       - "templates/index.html"
       - ".github/workflows/rational-solver.yml"
@@ -62,7 +72,7 @@ jobs:
 
       - name: Compile and test exact rational engine
         run: |
-          python -m py_compile app.py bounded_search.py equation_input.py eq171_family.py rational_search.py elliptic_engine.py sage_bridge.py curve_classifier.py solver_certificates.py
+          python -m py_compile app.py bounded_search.py search_runner.py equation_input.py eq171_family.py rational_search.py elliptic_engine.py sage_bridge.py curve_classifier.py solver_certificates.py
           python -m unittest discover -s tests -v
 
       - uses: actions/setup-node@v4

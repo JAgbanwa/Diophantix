@@ -481,6 +481,14 @@
             <label class="param-label" for="gen-solution-limit">Result cap</label>
             <input id="gen-solution-limit" class="num-input" type="number" min="1" max="10000" step="1" value="2000" required />
           </div>
+          <div id="gen-continuous-help">
+            <p class="hint">This classic interface runs one request at a time, subject to its time limit and result cap. For automatic continuation with saved batches, open the current app or use the command-line worker. In continuous mode the result cap above becomes the number of results per batch.</p>
+            <div class="btn-row">
+              <a id="gen-continuous-app" class="btn btn-ghost btn-sm" href="https://www.diophantix.com/app" target="_blank" rel="noopener">Open continuous search with these settings</a>
+              <button id="gen-worker-settings" class="btn btn-ghost btn-sm" type="button">Download worker settings</button>
+            </div>
+            <p class="hint">These options load the exact equation, bounds and number domains for a new search. Existing results remain on this page. The current app saves completed batches in your browser; the <a href="https://github.com/JAgbanwa/Diophantix/blob/main/README.md" target="_blank" rel="noopener">command-line worker</a> can keep computing without an open browser.</p>
+          </div>
           <p class="hint" id="gen-discovery-help" hidden>Discovery solves one coordinate exactly with no magnitude bound. Other coordinates use their intervals and selected number domains. Fractional searches require a polynomial or rational-polynomial equation.</p>
           <p class="hint" id="gen-integer-engine-help" hidden>Integer discovery uses the configured n and x intervals; polynomial roots in y are solved without a y bound. Other equations use the configured y interval.</p>
         </fieldset>
