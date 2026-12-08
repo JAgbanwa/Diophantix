@@ -415,6 +415,10 @@ _FORBIDDEN = re.compile(
 _MAX_MATH_INPUT_LENGTH = 5_000
 
 
+class _UnsupportedLatexCommand(ValueError):
+    """The arithmetic normalizer needs the optional full LaTeX parser."""
+
+
 def _compute_qr_sieve(f_py_exact, n_val, x_int_arr: np.ndarray,
                        moduli: tuple = _SIEVE_MODULI) -> np.ndarray:
     """Return a boolean numpy mask for x candidates that pass the QR pre-filter.
@@ -496,15 +500,9 @@ def parse_expr(raw: str):
     Safely parse *raw* (Python syntax or the supported LaTeX subset) into a
     sympy expression in n and x. Raises ValueError on invalid input.
     """
-    if len(str(raw)) > _MAX_MATH_INPUT_LENGTH:
-        raise ValueError("Expression too long (max 5,000 characters).")
-    raw = _normalize_mixed_math_input(raw).replace("^", "**")
-    # Implicit multiplication: 2x → 2*x, 3n → 3*n, 2(x+1) → 2*(x+1)
-    raw = re.sub(r'(\d)([A-Za-z(])', r'\1*\2', raw)
-    if len(raw) > _MAX_MATH_INPUT_LENGTH:
-        raise ValueError("Expression too long (max 5,000 characters).")
-    if _FORBIDDEN.search(raw):
-        raise ValueError("Expression contains a forbidden keyword.")
+    # Use the same multiplication and denominator rules as the General editor.
+    # In particular, x(...) is a product rather than a call to a SymPy Symbol.
+    raw = normalize_general_equation_input(raw).equation
 
     # The y²=f(n,x) editor labels its field as a right-hand side, but pasting a
     # complete equation is a natural and common workflow. Accept either side
@@ -516,12 +514,8 @@ def parse_expr(raw: str):
         left, right = (side.strip() for side in raw.split("=", 1))
         if not left or not right:
             raise ValueError("Both sides of the equation are required.")
-        try:
-            equation_locals = {"n": n_sym, "x": x_sym, "y": y_sym}
-            left_expr = sympify(left, locals=equation_locals, evaluate=True)
-            right_expr = sympify(right, locals=equation_locals, evaluate=True)
-        except SympifyError as exc:
-            raise ValueError(f"Cannot parse equation: {exc}") from exc
+        left_expr = _parse_normalized_general_eq(left)
+        right_expr = _parse_normalized_general_eq(right)
         if left_expr == y_sym**2:
             raw = right
         elif right_expr == y_sym**2:
@@ -532,10 +526,7 @@ def parse_expr(raw: str):
                 "equation whose other side is y^2."
             )
 
-    try:
-        expr = sympify(raw, locals={"n": n_sym, "x": x_sym}, evaluate=True)
-    except SympifyError as exc:
-        raise ValueError(f"Cannot parse expression: {exc}") from exc
+    expr = _parse_normalized_general_eq(raw)
     bad = expr.free_symbols - {n_sym, x_sym}
     if bad:
         raise ValueError(f"Unknown symbol(s): {', '.join(str(s) for s in bad)}")
@@ -603,6 +594,8 @@ def _normalize_mixed_math_input(raw: str) -> str:
         .replace(r"\times", "*")
         .replace(r"\[", "")
         .replace(r"\]", "")
+        .replace(r"\(", "")
+        .replace(r"\)", "")
         .replace("$", "")
     )
     normalized = re.sub(r"\\(?:qquad|quad)\b", " ", normalized)
@@ -615,7 +608,7 @@ def _normalize_mixed_math_input(raw: str) -> str:
 
     unsupported = re.search(r"\\(?:[A-Za-z]+|.)", normalized)
     if unsupported:
-        raise ValueError(
+        raise _UnsupportedLatexCommand(
             f"Unsupported LaTeX command {unsupported.group(0)!r}. "
             "Use \\frac{a}{b}, *, ^, n, x, and y."
         )
@@ -942,7 +935,9 @@ def index():
 @app.route("/api/latex", methods=["POST"])
 def api_latex():
     """Convert a Python-syntax expression to LaTeX (used for live preview)."""
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("expr"), str):
+        return jsonify({"ok": False, "error": "Provide an expression as text in the expr field."}), 400
     try:
         expr = parse_expr(data.get("expr", ""))
         return {"ok": True, "latex": sym_latex(expr)}
@@ -997,100 +992,86 @@ def api_demographics():
     })
 
 
+def _latex_conversion_payload(normalized: NormalizedEquation, mode: str) -> dict:
+    """Return editor text without expanding away original denominator holes."""
+    equation = normalized.equation
+    parsed = _parse_normalized_general_eq(equation, preserve_structure=True)
+    full_equation = equation if "=" in equation else f"{equation} = 0"
+
+    if mode == "gen":
+        return {"ok": True, "eq": full_equation}
+
+    expression = equation
+    if "=" in equation:
+        left, right = (side.strip() for side in equation.split("=", 1))
+        left_expr = _parse_normalized_general_eq(left, preserve_structure=True)
+        right_expr = _parse_normalized_general_eq(right, preserve_structure=True)
+        if left_expr == y_sym**2:
+            expression, parsed = right, right_expr
+        elif right_expr == y_sym**2:
+            expression, parsed = left, left_expr
+        else:
+            return {"ok": True, "eq": full_equation, "auto_gen": True}
+
+    if y_sym in parsed.free_symbols:
+        return {"ok": True, "eq": full_equation, "auto_gen": True}
+    return {"ok": True, "expr": expression, "latex": sym_latex(parsed)}
+
+
+def _normalize_full_latex(raw: str) -> NormalizedEquation:
+    """Retain broader LaTeX support, with strict parsing and final validation."""
+    from sympy.parsing.latex import parse_latex  # noqa: PLC0415
+
+    parts = re.split(r"(?<!\\)=", raw)
+    if len(parts) > 2:
+        raise ValueError("Expected one equation with a single '=' sign.")
+    if any(not part.strip() for part in parts):
+        raise ValueError("Both sides of the equation are required.")
+    # Strict parsing rejects incomplete input instead of accepting only a
+    # prefix. Do not expand, cancel, or collect: those operations can erase
+    # denominator exclusions before the exact solver ever receives the input.
+    converted = " = ".join(str(parse_latex(part.strip(), strict=True)) for part in parts)
+    return normalize_general_equation_input(converted)
+
+
 @app.route("/api/from_latex", methods=["POST"])
 def api_from_latex():
-    """Convert a LaTeX equation (or RHS expression) to a Python-syntax expression.
-
-    When mode == "gen", accepts a full equation with y (e.g. y^3 - y = x^4 - 2x - 2)
-    and returns both sides as a Python equation string suitable for the general
-    Diophantine solver.
-    """
-    data = request.get_json(silent=True) or {}
-    latex_raw = data.get("latex", "").strip()
-    mode = data.get("mode", "ec")          # "ec" (default) or "gen"
-    if not latex_raw:
-        return {"ok": False, "error": "No LaTeX provided."}
+    """Convert pasted arithmetic or LaTeX to the appropriate solver editor."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "Provide a JSON object with a latex text field."}), 400
+    raw = data.get("latex")
+    if not isinstance(raw, str) or not raw.strip():
+        return jsonify({"ok": False, "error": "Paste an equation or LaTeX expression first."}), 400
+    mode = data.get("mode", "ec")
+    if not isinstance(mode, str) or mode not in {"ec", "gen"}:
+        return jsonify({"ok": False, "error": "mode must be ec or gen."}), 400
 
     try:
-        from sympy.parsing.latex import parse_latex  # noqa: PLC0415
-    except ImportError:
-        return {"ok": False, "error": "LaTeX parsing requires antlr4-python3-runtime==4.11 (pip install antlr4-python3-runtime==4.11)."}
-
-    from sympy import expand as _expand, collect as _collect  # noqa: PLC0415
-
-    # ── General Diophantine mode: parse a full "LHS = RHS" LaTeX equation ──
-    if mode == "gen":
-        allowed = {n_sym, x_sym, y_sym}
-        # Split on the first bare '=' that is not part of \leq, \geq, \neq etc.
-        parts = re.split(r'(?<!\\)=', latex_raw, maxsplit=1)
-        if len(parts) == 2:
-            lhs_latex, rhs_latex = parts[0].strip(), parts[1].strip()
-        else:
-            lhs_latex, rhs_latex = latex_raw.strip(), "0"
+        # The common arithmetic/LaTeX subset shares the solver's exact input
+        # rules. This prevents n(...), x(...), or y(...) being imported as
+        # undefined function calls, and avoids changing scientific literals.
+        normalized = normalize_general_equation_input(raw)
+    except _UnsupportedLatexCommand:
         try:
-            lhs_sym = parse_latex(lhs_latex) if lhs_latex else sympify("0")
-            rhs_sym = parse_latex(rhs_latex) if rhs_latex else sympify("0")
+            normalized = _normalize_full_latex(raw)
+        except ImportError:
+            return jsonify({
+                "ok": False,
+                "error": (
+                    "Full LaTeX conversion is unavailable. Use arithmetic notation "
+                    "in the equation editor, or try again later."
+                ),
+            }), 503
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": f"Cannot parse LaTeX: {exc}"}
-        unknown = (lhs_sym.free_symbols | rhs_sym.free_symbols) - allowed
-        if unknown:
-            return {"ok": False, "error": f"Unknown symbol(s): {', '.join(str(s) for s in unknown)}. Only x, y, n are allowed."}
-        try:
-            lhs_py = str(_collect(_expand(lhs_sym), [y_sym, x_sym]))
-            rhs_py = str(_collect(_expand(rhs_sym), [y_sym, x_sym]))
-        except Exception:  # noqa: BLE001
-            lhs_py, rhs_py = str(lhs_sym), str(rhs_sym)
-        eq_str = f"{lhs_py} = {rhs_py}"
-        return {"ok": True, "eq": eq_str}
-
-    # ── EC mode: parse the RHS of y² = f(n, x) ──────────────────────────
-    # Strip leading  y^2 =  /  y² =  /  y^{2} =  so users can paste whole equations
-    cleaned = re.sub(
-        r'^\s*y\s*(?:\^\{?2\}?|²|\*\*2)\s*=\s*', '', latex_raw, flags=re.IGNORECASE
-    ).strip()
-    if not cleaned:
-        return {"ok": False, "error": "Expression is empty after stripping y² = prefix."}
-
-    try:
-        sym_expr = parse_latex(cleaned)
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": f"Cannot parse LaTeX: {exc}"}
-
-    # Validate: only n and x symbols allowed in RHS of y²=f(x,n)
-    # If y (or other vars) appear, automatically re-parse as a full gen equation
-    allowed = {n_sym, x_sym}
-    unknown = sym_expr.free_symbols - allowed
-    if unknown:
-        # Try to recover by treating the FULL input as a general equation
-        gen_allowed = {n_sym, x_sym, y_sym}
-        try:
-            parts = re.split(r'(?<!\\)=', latex_raw, maxsplit=1)
-            if len(parts) == 2:
-                lhs_s = parse_latex(parts[0].strip()) if parts[0].strip() else sympify("0")
-                rhs_s = parse_latex(parts[1].strip()) if parts[1].strip() else sympify("0")
-            else:
-                lhs_s, rhs_s = parse_latex(latex_raw.strip()), sympify("0")
-            still_bad = (lhs_s.free_symbols | rhs_s.free_symbols) - gen_allowed
-            if still_bad:
-                return {"ok": False, "error": f"Unknown symbol(s) in equation: {', '.join(str(s) for s in still_bad)}. Only x, y, and n are allowed."}
-            lhs_py = str(_collect(_expand(lhs_s), [y_sym, x_sym]))
-            rhs_py = str(_collect(_expand(rhs_s), [y_sym, x_sym]))
-            return {"ok": True, "eq": f"{lhs_py} = {rhs_py}", "auto_gen": True}
-        except Exception:
-            return {"ok": False, "error": f"Unknown symbol(s) in LaTeX: {', '.join(str(s) for s in unknown)}. Only x, y, and n are allowed."}
-
-    # Produce a clean, human-readable Python expression: expand then collect by x
-    try:
-        clean_expr = _collect(_expand(sym_expr), x_sym)
-        python_expr = str(clean_expr)
-    except Exception:  # noqa: BLE001
-        python_expr = str(sym_expr)  # fall back to raw form
-
-    try:
-        validated = parse_expr(python_expr)
-        return {"ok": True, "expr": python_expr, "latex": sym_latex(validated)}
+            return jsonify({"ok": False, "error": f"Cannot parse LaTeX: {exc}"}), 400
     except ValueError as exc:
-        return {"ok": False, "error": str(exc)}
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+    try:
+        return _latex_conversion_payload(normalized, mode)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
 
 
 @app.route("/api/solver-capabilities")
