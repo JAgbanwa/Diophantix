@@ -89,6 +89,8 @@ n_sym, x_sym, y_sym = symbols("n x y")
 _SSE_KEEPALIVE     = 'data: {"type":"heartbeat"}\n\n'
 _KEEPALIVE_SEC     = 5      # seconds between heartbeat pings (must be real data frames, not comments, for Render proxy)
 _SOFT_TIMEOUT      = 245    # graceful shutdown before gunicorn's 300 s hard limit
+_CONTINUOUS_BATCH_SECONDS = 20  # checkpoint well before a hosted request expires
+_CONTINUOUS_BATCH_ASSIGNMENTS = 250_000
 _EC_CHUNK          = 2_000_000   # max x values per vectorised chunk (keeps RAM under ~50 MB/chunk)
 _POLY_CHUNK        = 500_000     # x-chunk size for general Diophantine vectorised paths
 
@@ -2005,6 +2007,25 @@ def api_diophantine():  # noqa: C901
         search_scope = request.args.get("search_scope", "discovery").strip().lower()
         if search_scope not in {"bounded", "discovery"}:
             raise ValueError("search_scope must be bounded or discovery.")
+        resumable_raw = request.args.get("resumable", "0")
+        if resumable_raw not in {"0", "1"}:
+            raise ValueError("resumable must be 0 or 1.")
+        resumable = resumable_raw == "1"
+        resume_cursor = request.args.get("resume_cursor") or None
+        if (resumable or resume_cursor is not None) and search_scope != "bounded":
+            raise ValueError("Resumable searches require search_scope=bounded.")
+        if resume_cursor is not None and not resumable:
+            raise ValueError("A resume_cursor requires resumable=1.")
+        if resume_cursor is not None and len(resume_cursor) > 65_536:
+            raise ValueError("The resume cursor is too large.")
+        batch_seconds = int(request.args.get("batch_seconds", _CONTINUOUS_BATCH_SECONDS))
+        batch_assignments = int(request.args.get(
+            "batch_assignments", _CONTINUOUS_BATCH_ASSIGNMENTS,
+        ))
+        if not 1 <= batch_seconds <= 30:
+            raise ValueError("batch_seconds must be between 1 and 30.")
+        if not 1 <= batch_assignments <= 1_000_000:
+            raise ValueError("batch_assignments must be between 1 and 1,000,000.")
         parse_bound = _parse_rational_bound if search_scope == "bounded" else _parse_integer_bound
         x_min = parse_bound(
             request.args.get("x_min", -50),
@@ -2178,8 +2199,11 @@ def api_diophantine():  # noqa: C901
                 coprime_nx=coprime_nx,
                 skip_zero_n=skip_zero_n,
                 skip_zero_x=skip_zero_x,
-                timeout_seconds=_SOFT_TIMEOUT,
+                timeout_seconds=batch_seconds if resumable else _SOFT_TIMEOUT,
                 heartbeat_seconds=_KEEPALIVE_SEC,
+                resumable=resumable,
+                resume_cursor=resume_cursor,
+                assignment_limit=batch_assignments if resumable else None,
             ):
                 yield sse(event)
             return

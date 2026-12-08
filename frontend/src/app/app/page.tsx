@@ -6,6 +6,8 @@ import { useI18n, LANG_OPTIONS } from "@/hooks/useI18n";
 import { I18N } from "@/lib/i18n-translations";
 import Link from "next/link";
 import InsightPanel from "@/components/InsightPanel";
+import ContinuousSearchPanel, { downloadText } from "@/components/ContinuousSearchPanel";
+import { ContinuousSearch, createSavedSearch, listSavedSearches, readSavedSearch, recentSavedSolutions, requestSearchStoragePersistence, RESULT_PREVIEW_SIZE, workerSettings, type SavedSearch } from "@/lib/continuous-search";
 
 /* ── SVG icon components ─────────────────────────────────────────────────── */
 const SunIcon = () => (
@@ -274,7 +276,7 @@ function generalCompletionLabel(meta: { searchComplete?: boolean; fullBoxComplet
 interface HistoryItem {
   id: string; equation: string; nMin: string; nMax: string; nDenom: string;
   xMode: string; xMin: string; xMax: string; pinned: boolean;
-  solCount: number; timestamp: number; mode: string;
+  solCount: number | string; timestamp: number; mode: string;
   xScaleFactor?: string; xCenterExpr?: string; xHalfWidth?: string;
   xDivisorPoly?: string; xDivisorMax?: string;
   xStartExpr?: string; xEndExpr?: string; xStepExpr?: string;
@@ -284,6 +286,7 @@ interface HistoryItem {
   genCoprimeNX?: boolean;
   genVarMode?: "2var" | "3var";
   genSearchScope?: GeneralSearchScope;
+  genContinuous?: boolean;
   searchComplete?: boolean;
   fullBoxComplete?: boolean;
   stopReason?: string;
@@ -503,6 +506,7 @@ export default function SolverPage() {
   const [genRationalHeight, setGenRationalHeight] = useState("12");
   const [genSolutionLimit, setGenSolutionLimit] = useState("2000");
   const [genSearchScope, setGenSearchScope] = useState<GeneralSearchScope>("bounded");
+  const [genContinuous, setGenContinuous] = useState(true);
   const [genProjectionMode, setGenProjectionMode] = useState<"adaptive"|"all">("all");
   const [genPreferIntegerY, setGenPreferIntegerY] = useState(true);
   const [deepEngine, setDeepEngine] = useState<"off"|"native"|"auto"|"sage">("auto");
@@ -538,6 +542,8 @@ export default function SolverPage() {
   const [showExactMap, setShowExactMap] = useState(false);
   const [solverCertificates, setSolverCertificates] = useState<any[]>([]);
   const [rankReports, setRankReports] = useState<any[]>([]);
+  const [savedSearch, setSavedSearch] = useState<SavedSearch | null>(null);
+  const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([]);
 
   /* ── Infeasibility proof state ───────────────────────────────────── */
   const [proofState, setProofState] = useState<"idle"|"loading"|"proved"|"failed">("idle");
@@ -584,6 +590,8 @@ export default function SolverPage() {
 
   /* ── Refs ─────────────────────────────────────────────────────────────── */
   const evtSourceRef  = useRef<EventSource|null>(null);
+  const continuousRef = useRef<ContinuousSearch | null>(null);
+  const searchGenerationRef = useRef(0);
   const canvasRef     = useRef<HTMLCanvasElement>(null);
   const bgCanvasRef   = useRef<HTMLCanvasElement>(null);
   const allSolsRef    = useRef<Solution[]>([]);
@@ -668,6 +676,7 @@ export default function SolverPage() {
       if (p.get("rational_height")) setGenRationalHeight(p.get("rational_height")!);
       if (p.get("solution_limit")) setGenSolutionLimit(p.get("solution_limit")!);
       setGenSearchScope(p.get("search_scope") === "discovery" ? "discovery" : "bounded");
+      setGenContinuous(p.get("resumable") !== "0");
       if (p.has("projection_mode")) setGenProjectionMode(p.get("projection_mode") === "all" ? "all" : "adaptive");
       if (p.has("prefer_integer_y")) setGenPreferIntegerY(p.get("prefer_integer_y") !== "0");
       const sharedEngine = p.get("deep_engine");
@@ -683,6 +692,26 @@ export default function SolverPage() {
       if (p.get("n_max")) setNMax(p.get("n_max")!);
       if (p.get("n_denom")) setNDenom(p.get("n_denom")!);
     }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const generation = searchGenerationRef.current;
+    void listSavedSearches().then(searches => {
+      if (!active) return;
+      setSavedSearches(searches);
+      const params = new URLSearchParams(window.location.search);
+      if (searches[0] && searchGenerationRef.current === generation && !params.has("eq") && !params.has("expr")) void openSavedSearch(searches[0].id);
+    }).catch(() => { /* Storage is only required when a saved search is started. */ });
+    return () => {
+      active = false;
+      searchGenerationRef.current++;
+      const current = continuousRef.current;
+      continuousRef.current = null;
+      current?.pause();
+      evtSourceRef.current?.close();
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -935,6 +964,7 @@ export default function SolverPage() {
       rational_height: genRationalHeight,
       solution_limit: genSolutionLimit,
       search_scope: genSearchScope,
+      resumable: genSearchScope === "bounded" && genContinuous ? "1" : "0",
       projection_mode: genSearchScope === "bounded" ? "adaptive" : genProjectionMode,
       prefer_integer_y: genPreferIntegerY && genDomains.y !== "rational" ? "1" : "0",
       deep_engine: genSearchScope === "bounded" ? "off" : deepEngine,
@@ -957,8 +987,129 @@ export default function SolverPage() {
     setProofData(null);
   }
 
+  function rememberSavedSearch(saved: SavedSearch) {
+    setSavedSearch(saved);
+    setSavedSearches(previous => [saved, ...previous.filter(item => item.id !== saved.id)].slice(0, 50));
+  }
+
+  function showSavedRows(rows: Solution[]) {
+    allSolsRef.current = rows.slice(-RESULT_PREVIEW_SIZE);
+    setSolutions(allSolsRef.current);
+    setShowTable(allSolsRef.current.length > 0);
+    setNSummary([...new Set(allSolsRef.current.map(row => String(row.n)))]);
+  }
+
+  function savedProgress(saved: SavedSearch) {
+    return saved.complete ? 100 : saved.candidates === "0" ? 0
+      : Math.min(99.9, Number(BigInt(saved.checked) * 10000n / BigInt(saved.candidates)) / 100);
+  }
+
+  async function openSavedSearch(id: string) {
+    const generation = ++searchGenerationRef.current;
+    const previous = continuousRef.current;
+    continuousRef.current = null;
+    previous?.pause();
+    evtSourceRef.current?.close(); evtSourceRef.current = null;
+    try {
+      const saved = await readSavedSearch(id);
+      if (!saved) throw new Error("This saved search could not be found in this browser.");
+      const rows = await recentSavedSolutions(id, saved.resultBatches);
+      if (generation !== searchGenerationRef.current) return;
+      rememberSavedSearch(saved);
+      searchMetaRef.current = { ...saved.meta };
+      loadHistoryItem(saved.meta as unknown as HistoryItem);
+      setGenContinuous(true);
+      showSavedRows(rows);
+      setIsSearching(false); setWarning("");
+      setSearchScope(String(saved.meta.scope || ""));
+      setCompletionSummary(saved.complete ? generalCompletionLabel(saved.meta) : "Saved progress — paused");
+      setProgress(savedProgress(saved));
+      setProgressMsg(`${BigInt(saved.checked).toLocaleString()} committed assignments · ${BigInt(saved.totalSolutions).toLocaleString()} saved solutions`);
+      setStatusMsg(saved.complete ? `${generalCompletionLabel(saved.meta)} — ${saved.totalSolutions} solutions saved.` : "Saved search restored. Select Resume saved search to continue from its checkpoint.");
+      setStatusCls(saved.complete ? "status-done" : "status-warn");
+      setShowEmpty(saved.complete && saved.totalSolutions === "0");
+      setShowPlot(false);
+    } catch (error) {
+      if (generation === searchGenerationRef.current) { setWarning(error instanceof Error ? error.message : "Could not open saved search."); setIsSearching(false); }
+    }
+  }
+
+  async function launchContinuousSearch(url: string, meta: Record<string, unknown>, existing?: SavedSearch) {
+    const generation = searchGenerationRef.current;
+    requestSearchStoragePersistence();
+    try {
+      const saved = existing ? await readSavedSearch(existing.id) : await createSavedSearch(url, meta);
+      if (generation !== searchGenerationRef.current) return;
+      if (!saved) throw new Error("This saved search could not be found.");
+      if (saved.complete) { await openSavedSearch(saved.id); return; }
+      if (existing) {
+        const rows = await recentSavedSolutions(saved.id, saved.resultBatches);
+        if (generation !== searchGenerationRef.current) return;
+        showSavedRows(rows);
+      }
+      rememberSavedSearch(saved);
+      searchMetaRef.current = { ...saved.meta, continuous: true };
+      const controller = new ContinuousSearch(saved, {
+        event(message) {
+          if (continuousRef.current !== controller) return;
+          if (message.type === "warning") setWarning(String(message.message || ""));
+          if (message.type === "start") {
+            if (message.scope) setSearchScope(String(message.scope));
+            searchMetaRef.current.scope = message.scope;
+            searchMetaRef.current.normalizedEquation = message.normalized_equation;
+            searchMetaRef.current.inputNormalization = message.input_normalization;
+            const inputEquation = String(saved.meta.genEq || "");
+            if (genEqRef.current === inputEquation && message.input_normalization && typeof message.normalized_equation === "string") setEquationInterpretation({ input: inputEquation, normalized: message.normalized_equation });
+          }
+          if (message.type === "progress") {
+            setProgress(Math.min(Number(message.pct) || 0, 99.9));
+            const checked = message.assignments_checked_exact ?? message.candidate_pairs_checked_exact ?? "0";
+            setProgressMsg(`${checked} exact assignments reached · ${controller.saved.totalSolutions} solutions saved · current batch not yet committed`);
+          }
+        },
+        committed(updated, rows) {
+          if (continuousRef.current !== controller) return;
+          rememberSavedSearch(updated);
+          searchMetaRef.current = { ...updated.meta };
+          showSavedRows([...allSolsRef.current, ...rows]);
+          setProgress(savedProgress(updated));
+          setProgressMsg(`${BigInt(updated.checked).toLocaleString()} committed assignments · ${BigInt(updated.totalSolutions).toLocaleString()} saved solutions`);
+          setSearchScope(String(updated.meta.scope || ""));
+          setShowEmpty(updated.complete && updated.totalSolutions === "0");
+        },
+        phase(phase, message, updated) {
+          if (continuousRef.current !== controller) return;
+          setIsSearching(phase === "running" || phase === "retrying");
+          setStatusMsg(message);
+          setStatusCls(phase === "complete" ? "status-done" : phase === "paused" ? "status-warn" : "status-running");
+          setCompletionSummary(phase === "complete" ? generalCompletionLabel(updated.meta) : phase === "paused" ? "Saved progress — paused" : "Continuous search — in progress");
+          if (phase === "complete" || phase === "paused") saveToHistory(updated.totalSolutions);
+        },
+      });
+      continuousRef.current = controller;
+      controller.start();
+    } catch (error) {
+      if (generation !== searchGenerationRef.current) return;
+      setIsSearching(false); setStatusCls("status-error");
+      setStatusMsg(error instanceof Error ? error.message : "Could not save search progress. Download worker settings to run outside the browser.");
+    }
+  }
+
+  async function resumeSavedSearch() {
+    if (!savedSearch) return;
+    const previous = continuousRef.current;
+    continuousRef.current = null;
+    previous?.pause();
+    searchGenerationRef.current++;
+    loadHistoryItem(savedSearch.meta as unknown as HistoryItem);
+    setGenContinuous(true); setIsSearching(true); setWarning("");
+    await launchContinuousSearch(savedSearch.url, savedSearch.meta, savedSearch);
+  }
+
   /* ── Stop search ─────────────────────────────────────────────────────── */
   const stopSearch = useCallback(() => {
+    searchGenerationRef.current++;
+    if (continuousRef.current) { continuousRef.current.pause(); return; }
     if (evtSourceRef.current) { evtSourceRef.current.close(); evtSourceRef.current = null; }
     if (searchMetaRef.current.mode === "gen") {
       searchMetaRef.current.searchComplete = false;
@@ -998,6 +1149,11 @@ export default function SolverPage() {
 
   /* ── Start search ────────────────────────────────────────────────────── */
   const startSearch = useCallback(() => {
+    searchGenerationRef.current++;
+    const previous = continuousRef.current;
+    continuousRef.current = null;
+    previous?.pause();
+    setSavedSearch(null);
     if (evtSourceRef.current) { evtSourceRef.current.close(); evtSourceRef.current = null; }
     allSolsRef.current = [];
     nTotalRef.current = 0;
@@ -1030,7 +1186,7 @@ export default function SolverPage() {
       genEq: genEq.trim(), genXMin, genXMax, genYMin, genYMax,
       genPointType, genRationalHeight, genSolutionLimit,
       genDomains: { ...genDomains }, genCoprimeNX, genVarMode,
-      genSearchScope, searchComplete: false, fullBoxComplete: false,
+      genSearchScope, genContinuous, continuous: solverMode === "gen" && genSearchScope === "bounded" && genContinuous, searchComplete: false, fullBoxComplete: false,
       genProjectionMode, genPreferIntegerY,
       deepEngine, descentDepth, proofCertificate, threeDescent,
       skipZeroN, skipZeroX, startedAt: Date.now(),
@@ -1041,6 +1197,10 @@ export default function SolverPage() {
     setStatusMsg(t("status-starting")); setStatusCls("status-running");
 
     const url = solverMode === "gen" ? buildDiophURL() : buildSearchURL();
+    if (solverMode === "gen" && genSearchScope === "bounded" && genContinuous) {
+      void launchContinuousSearch(url, searchMetaRef.current);
+      return;
+    }
     const es = new EventSource(url);
     evtSourceRef.current = es;
     let domainsConfirmed = solverMode !== "gen";
@@ -1207,13 +1367,13 @@ export default function SolverPage() {
       xStartExpr, xEndExpr, xStepExpr, skipZeroN, skipZeroX,
       genEq, genXMin, genXMax, genYMin, genYMax,
       genPointType, genRationalHeight, genSolutionLimit,
-      genSearchScope,
+      genSearchScope, genContinuous,
       genDomains, genCoprimeNX, genCanRequireCoprime,
       genProjectionMode, genPreferIntegerY, deepEngine, descentDepth,
       proofCertificate, threeDescent]);
 
   /* ── Save to history ──────────────────────────────────────────────────── */
-  function saveToHistory(solCount: number) {
+  function saveToHistory(solCount: number | string) {
     const meta = searchMetaRef.current;
     const item: HistoryItem = {
       id: Date.now().toString(),
@@ -1232,6 +1392,7 @@ export default function SolverPage() {
       genCoprimeNX: meta.genCoprimeNX,
       genVarMode: meta.genVarMode,
       genSearchScope: meta.genSearchScope,
+      genContinuous: meta.genContinuous,
       searchComplete: meta.searchComplete,
       fullBoxComplete: meta.fullBoxComplete,
       stopReason: meta.stopReason,
@@ -1257,7 +1418,7 @@ export default function SolverPage() {
           || h.genSearchScope !== item.genSearchScope
         )
       )).slice(0, MAX_HISTORY - 1)];
-      localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
+      try { localStorage.setItem(HISTORY_KEY, JSON.stringify(next)); } catch { /* Optional history must not interrupt a durable search. */ }
       return next;
     });
   }
@@ -1285,6 +1446,7 @@ export default function SolverPage() {
       setGenRationalHeight(h.genRationalHeight || "12");
       setGenSolutionLimit(h.genSolutionLimit || "2000");
       setGenSearchScope(h.genSearchScope || "discovery");
+      setGenContinuous(h.genContinuous !== false);
       setGenProjectionMode(h.genProjectionMode || "all");
       setGenPreferIntegerY(h.genPreferIntegerY ?? true);
     } else {
@@ -1910,7 +2072,9 @@ export default function SolverPage() {
     const domains: VariableDomains | undefined = meta.mode === "gen" ? meta.genDomains : undefined;
     const domainHeader = domains ? ",n_domain,x_domain,y_domain,coprime_nx,search_scope,n_min,n_max,x_min,x_max,y_min,y_max,rational_height,solution_limit,search_complete,full_box_complete,stop_reason,rational_height_variables,assignments_checked,candidate_pairs,input_equation,normalized_equation,input_normalization" : "";
     const domainValues = domains ? "," + [domains.n, domains.x, domains.y, Boolean(meta.genCoprimeNX), meta.genSearchScope, meta.nMin, meta.nMax, meta.genXMin, meta.genXMax, meta.genYMin, meta.genYMax, meta.genRationalHeight, meta.genSolutionLimit, meta.searchComplete === true, meta.fullBoxComplete === true, meta.stopReason || "", (meta.rationalHeightVariables || []).join(";"), meta.assignmentsChecked ?? "", meta.candidatePairs ?? "", meta.equation, meta.normalizedEquation, meta.inputNormalization].map(value => `"${String(value ?? "").replace(/"/g, '""')}"`).join(",") : "";
-    const rows = ["#,n,x,y" + domainHeader, ...solutions.map((s,i) => `${i+1},${s.n},${s.x},${s.y}${domainValues}`)];
+    const previewHeader = meta.continuous ? ",export_scope,total_saved_solutions,preview_limit" : "";
+    const previewValues = meta.continuous ? `,"displayed_preview","${savedSearch?.totalSolutions ?? solutions.length}","${RESULT_PREVIEW_SIZE}"` : "";
+    const rows = ["#,n,x,y" + domainHeader + previewHeader, ...solutions.map((s,i) => `${i+1},${s.n},${s.x},${s.y}${domainValues}${previewValues}`)];
     const blob = new Blob([rows.join("\n")], {type:"text/csv"});
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
     a.download = "elliptic_solutions.csv"; a.click();
@@ -1956,7 +2120,8 @@ export default function SolverPage() {
         + `\n  Search mode & ${meta.genSearchScope || "discovery"} \\\\`
         + `\n  Coverage & ${generalCompletionLabel(meta)} \\\\`
         + `\n  Rational scan height & $H = ${meta.genRationalHeight}$ \\\\`
-        + `\n  Result cap & ${meta.genSolutionLimit} \\\\`
+        + `\n  ${meta.continuous ? "Results per batch" : "Result cap"} & ${meta.genSolutionLimit} \\\\`
+        + (meta.continuous ? `\n  Export scope & Displayed preview only (${savedSearch?.totalSolutions ?? solutions.length} saved in total) \\\\` : "")
         + (meta.rationalHeightVariables?.length ? `\n  Height-limited coordinates & ${meta.rationalHeightVariables.join(", ")} \\\\` : "")
         + `\n  $y$ range & $[${meta.genYMin},\\;${meta.genYMax}]$ \\\\`
         + (meta.normalizedEquation ? `\n  Interpreted equation & $${meta.normalizedEquation.replace(/\*\*/g, "^").replace(/\*/g, " \\cdot ")}$ \\\\` : "")
@@ -1996,7 +2161,7 @@ export default function SolverPage() {
   $n$ range & $[${meta.nMin ?? "?"},\\;${meta.nMax ?? "?"}]$ \\\\
   $x$ range & $[${(meta.mode === "gen" ? meta.genXMin : meta.xMin) ?? "?"},\\;${(meta.mode === "gen" ? meta.genXMax : meta.xMax) ?? "?"}]$ \\\\
 ${domainRows}
-  Total solutions found & ${filteredSols.length} \\\\
+  ${meta.continuous ? "Displayed solutions in this preview" : "Total solutions found"} & ${filteredSols.length} \\\\
   \\bottomrule
 \\end{tabular}
 
@@ -2038,7 +2203,8 @@ ${tableRows}
           + `<tr><td>y range</td><td>[${escHtml(String(meta.genYMin))}, ${escHtml(String(meta.genYMax))}]</td></tr>`
           + `<tr><td>Coverage</td><td>${generalCompletionLabel(meta)}${meta.stopReason ? ` (${escHtml(meta.stopReason)})` : ""}</td></tr>`
           + `<tr><td>Rational scan height</td><td>H = ${escHtml(String(meta.genRationalHeight))}${meta.rationalHeightVariables?.length ? `; applies to ${escHtml(meta.rationalHeightVariables.join(", "))}` : ""}</td></tr>`
-          + `<tr><td>Result cap</td><td>${escHtml(String(meta.genSolutionLimit))}</td></tr>`
+          + `<tr><td>${meta.continuous ? "Results per batch" : "Result cap"}</td><td>${escHtml(String(meta.genSolutionLimit))}</td></tr>`
+          + (meta.continuous ? `<tr><td>Export scope</td><td>Displayed preview only; ${savedSearch?.totalSolutions ?? solutions.length} solutions saved in total.</td></tr>` : "")
           + `<tr><td>Search scope</td><td>${escHtml(meta.scope || searchScope || "Coverage has not been confirmed.")}</td></tr>`
           + (meta.normalizedEquation ? `<tr><td>Interpreted equation</td><td>${escHtml(meta.normalizedEquation)}</td></tr>` : "")
           + (meta.inputNormalization ? `<tr><td>Input interpretation</td><td>${escHtml(meta.inputNormalization)}</td></tr>` : "")
@@ -2099,7 +2265,7 @@ ${tableRows}
     <tr><td>n range</td><td>[${escHtml(String(meta.nMin ?? "?"))}, ${escHtml(String(meta.nMax ?? "?"))}]</td></tr>
     <tr><td>x range</td><td>[${escHtml(String((meta.mode === "gen" ? meta.genXMin : meta.xMin) ?? "?"))}, ${escHtml(String((meta.mode === "gen" ? meta.genXMax : meta.xMax) ?? "?"))}]</td></tr>
     ${domainRows}
-    <tr><td>Solutions found</td><td>${sols.length}</td></tr>
+    <tr><td>${meta.continuous ? "Displayed solutions in this preview" : "Solutions found"}</td><td>${sols.length}</td></tr>
   </table>
 
   ${graphSection}
@@ -2607,9 +2773,16 @@ ${tableRows}
                   <option value="discovery">Discovery search</option>
                 </select>
                 {genSearchScope === "bounded" && (
-                  <p className="hint">
+                  <><p className="hint">
                     Every returned value stays inside its inclusive n, x and y interval. Bounds accept exact decimals, scientific notation such as 1e20, or fractions such as 11/10. Integer domains scan only integers in the interval. Scanned rational coordinates also obey H; solved roots have no H cap. Requires a polynomial or rational-polynomial equation.
                   </p>
+                  <label className="checkbox-row">
+                    <input type="checkbox" checked={genContinuous} onChange={event => setGenContinuous(event.target.checked)} />
+                    <span>Continue automatically and save progress</span>
+                  </label>
+                  <p className="hint">Continuous searches resume between requests without a total time or result cap. Results and progress are saved in this browser; keep the tab open to compute.</p>
+                  <button className="btn btn-ghost btn-sm" type="button" onClick={() => downloadText(workerSettings({ url: buildDiophURL() }), "diophantix-worker-settings.json")}>Download current settings for worker</button>
+                  </>
                 )}
                 {genPointType === "integer" && genSearchScope === "discovery" ? (
                   <p className="hint">
@@ -2631,7 +2804,7 @@ ${tableRows}
                         />
                       </div>}
                       <div className="range-field">
-                        <label className="param-label" htmlFor="gen-solution-limit">Result cap</label>
+                        <label className="param-label" htmlFor="gen-solution-limit">{genSearchScope === "bounded" && genContinuous ? "Results per batch" : "Result cap"}</label>
                         <input
                           id="gen-solution-limit"
                           className="num-input"
@@ -2808,10 +2981,13 @@ ${tableRows}
               {t("btn-run")}
             </button>
             <button className="btn btn-danger btn-sm" type="button" disabled={!isSearching} onClick={stopSearch}>
-              {t("btn-stop")}
+              {savedSearch && !savedSearch.complete ? "Pause search" : t("btn-stop")}
             </button>
             <button className="btn btn-ghost btn-sm" type="button" onClick={() => {
               stopSearch();
+              continuousRef.current = null;
+              allSolsRef.current = [];
+              setSavedSearch(null);
               setSolutions([]); setShowTable(false); setShowEmpty(false);
               setProofState("idle"); setProofData(null);
               setStatusMsg(t("status-idle"));
@@ -2825,11 +3001,13 @@ ${tableRows}
               <ClockIcon /> {t("btn-history")}
               {history.length > 0 && <span className="history-badge">{history.length}</span>}
             </button>
+            {!savedSearch && savedSearches.length > 0 && <button className="btn btn-ghost btn-sm" type="button" disabled={isSearching} onClick={() => void openSavedSearch(savedSearches[0].id)}>Open saved continuous searches</button>}
           </div>
         </aside>
 
         {/* ─── Right panel: results ────────────────────────────────────────── */}
         <section className="panel panel-results">
+          {savedSearch && <ContinuousSearchPanel key={savedSearch.id} saved={savedSearch} searches={savedSearches} isRunning={isSearching} onOpen={id => void openSavedSearch(id)} onResume={() => void resumeSavedSearch()} onError={setWarning} />}
           {/* Progress bar */}
           {(isSearching || progress > 0) && (
             <div className="progress-header">
@@ -2984,7 +3162,7 @@ ${tableRows}
             <div style={{marginBottom:14}}>
               <div className="n-summary-title">
                 {solverMode === "gen"
-                  ? "Distinct n values represented in returned solutions"
+                  ? savedSearch ? "Distinct n values in the displayed results" : "Distinct n values represented in returned solutions"
                   : t("n-summary-title")}
               </div>
               {solverMode !== "gen" && (
@@ -3012,6 +3190,7 @@ ${tableRows}
           {/* Results table */}
           {showTable && (
             <div>
+              {savedSearch && <p className="hint" role="note">Displaying the latest {solutions.length} of {BigInt(savedSearch.totalSolutions).toLocaleString()} saved solutions (at most {RESULT_PREVIEW_SIZE} on screen). Filters, plots, observations and preview exports apply to these displayed points. Export all saved CSV or download saved result batches above for the full results.</p>}
               <div className="table-header-row">
                 <div className="table-title">
                   {pointFilter==="rational"?"ℚ":pointFilter==="integer"?"ℤ":"ℚ+ℤ"}{" "}
@@ -3020,12 +3199,12 @@ ${tableRows}
                 <div className="table-actions">
                   <span className="badge">{filteredSols.length} {filteredSols.length!==1?t("sol-plural"):t("sol-singular")}</span>
                   <div className="export-group">
-                    <button className="btn btn-ghost btn-sm" type="button" onClick={exportCSV}><DownloadIcon /> {t("btn-export-csv")}</button>
-                    <button className="btn btn-ghost btn-sm" type="button" onClick={exportLatex}><DownloadIcon /> {t("btn-export-latex")}</button>
-                    <button className="btn btn-ghost btn-sm" type="button" onClick={exportPDF}><DownloadIcon /> {t("btn-export-pdf")}</button>
+                    <button className="btn btn-ghost btn-sm" type="button" onClick={exportCSV}><DownloadIcon /> {savedSearch ? "Export preview CSV" : t("btn-export-csv")}</button>
+                    <button className="btn btn-ghost btn-sm" type="button" onClick={exportLatex}><DownloadIcon /> {savedSearch ? "Export preview LaTeX" : t("btn-export-latex")}</button>
+                    <button className="btn btn-ghost btn-sm" type="button" onClick={exportPDF}><DownloadIcon /> {savedSearch ? "Export preview PDF" : t("btn-export-pdf")}</button>
                     <button className="btn btn-ghost btn-sm" type="button" onClick={exportBibTeX}><DownloadIcon /> {t("btn-export-bibtex")}</button>
                     <button className="btn btn-ghost btn-sm" type="button" onClick={shareURL} style={{display:"flex",alignItems:"center",gap:"4px"}}><LinkIcon /> URL</button>
-                    <button className="btn btn-ghost btn-sm" type="button" style={{display:"flex",alignItems:"center",gap:"4px"}} onClick={() => { saveToHistory(solutions.length); showToast(t("history-restore-note")); }}><PinIcon /> {t("btn-history")}</button>
+                    <button className="btn btn-ghost btn-sm" type="button" style={{display:"flex",alignItems:"center",gap:"4px"}} onClick={() => { saveToHistory(savedSearch?.totalSolutions ?? solutions.length); showToast(t("history-restore-note")); }}><PinIcon /> {t("btn-history")}</button>
                   </div>
                   <div className="pt-filter-group">
                     {(["all","integer","rational"] as const).map(f => (

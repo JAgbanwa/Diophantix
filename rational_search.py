@@ -173,6 +173,8 @@ def _ordered_domain_value(values: Sequence[Fraction | int], index: int) -> Fract
 
 def iter_domain_product(
     values: Sequence[Sequence[Fraction | int]],
+    *,
+    start_index: int = 0,
 ) -> Iterator[tuple[Fraction, ...]]:
     """Visit a finite grid fairly, reaching small coordinates on every axis.
 
@@ -181,8 +183,21 @@ def iter_domain_product(
     in max-index shells, so no coordinate waits for a huge inner interval to
     finish. Each shell is split into disjoint faces by its first maximal axis;
     every tuple appears exactly once, with O(number of axes) working memory.
+
+    ``start_index`` seeks directly to that assignment without visiting the
+    preceding ones. A binary search locates its shell, and mixed-radix indexing
+    locates its face. Indices and interval lengths are arbitrary-size integers;
+    resuming a distant checkpoint never calls ``len(range(...))`` or ``islice``
+    over the already searched prefix.
     """
+    if not isinstance(start_index, int) or isinstance(start_index, bool) or start_index < 0:
+        raise ExactRationalSearchError("Assignment start index must be a nonnegative integer.")
     counts = tuple(domain_value_count(axis_values) for axis_values in values)
+    total = domain_product_count(values)
+    if start_index > total:
+        raise ExactRationalSearchError("Assignment start index exceeds the finite search scope.")
+    if start_index == total:
+        return
     if not counts:
         yield ()
         return
@@ -190,25 +205,57 @@ def iter_domain_product(
         return
     current = [Fraction(0)] * len(values)
 
-    def face(axis: int, anchor: int, radius: int) -> Iterator[tuple[Fraction, ...]]:
+    def face(
+        axis: int, anchor: int, radius: int, sizes: tuple[int, ...],
+        suffix_counts: list[int], offset: int = 0,
+    ) -> Iterator[tuple[Fraction, ...]]:
         if axis == len(values):
             yield tuple(current)
             return
         if axis == anchor:
             current[axis] = _ordered_domain_value(values[axis], radius)
-            yield from face(axis + 1, anchor, radius)
+            yield from face(axis + 1, anchor, radius, sizes, suffix_counts, offset)
             return
         # Earlier coordinates are strictly below the shell radius. Later
         # coordinates may reach it, assigning corners to exactly one face.
-        stop = min(counts[axis], radius + (axis > anchor))
-        for index in range(stop):
+        start, remainder = divmod(offset, suffix_counts[axis + 1])
+        for index in range(start, sizes[axis]):
             current[axis] = _ordered_domain_value(values[axis], index)
-            yield from face(axis + 1, anchor, radius)
+            yield from face(axis + 1, anchor, radius, sizes, suffix_counts, remainder)
+            remainder = 0
 
-    for radius in range(max(counts)):
+    def shell_prefix(radius: int) -> int:
+        count = 1
+        for size in counts:
+            count *= min(size, radius)
+        return count
+
+    # A small offset needs no work proportional even to the number of digits
+    # in distant interval endpoints; shell r contains at least r+1 points.
+    lower, upper = 0, min(max(counts), start_index + 1)
+    while lower < upper:
+        middle = (lower + upper) // 2
+        if shell_prefix(middle + 1) <= start_index:
+            lower = middle + 1
+        else:
+            upper = middle
+    offset = start_index - shell_prefix(lower)
+    for radius in range(lower, max(counts)):
         for anchor in range(len(values) - 1, -1, -1):
             if radius < counts[anchor]:
-                yield from face(0, anchor, radius)
+                sizes = tuple(
+                    1 if axis == anchor else min(count, radius + (axis > anchor))
+                    for axis, count in enumerate(counts)
+                )
+                suffix_counts = [1] * (len(counts) + 1)
+                for axis in range(len(counts) - 1, -1, -1):
+                    suffix_counts[axis] = sizes[axis] * suffix_counts[axis + 1]
+                face_count = suffix_counts[0]
+                if offset >= face_count:
+                    offset -= face_count
+                    continue
+                yield from face(0, anchor, radius, sizes, suffix_counts, offset)
+                offset = 0
 
 
 def _sqrt_fraction(value: Fraction) -> Fraction | None:

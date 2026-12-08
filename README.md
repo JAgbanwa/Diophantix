@@ -272,25 +272,148 @@ even through cancellation or nested division. For example, `(x-1)/(x-1)`
 still excludes `x=1`, and `1/(1/x)` still excludes `x=0`. Recognized curve
 families and elliptic seed catalogs do not replace the bounded grid.
 
-The result cap and server time limit can stop large searches. A partial set is
-never labeled complete, including when a root evaluation fails or the browser
-stops the stream. The API reports:
+The main app continues bounded searches automatically in saved batches by
+default. A request's time, assignment, or result budget ends that batch, and
+the next batch resumes at its exact checkpoint. There is **no overall duration,
+assignment, or result cap** in this mode. A partial set is never labeled
+complete, including when a root evaluation fails or the browser stops the
+stream. The API reports:
 
 | Field | Meaning |
 | --- | --- |
-| `complete` | The entire advertised finite scope was checked. |
+| `complete` | This request checked the entire advertised finite scope from its origin. A resumed suffix alone cannot certify its earlier prefix. |
 | `full_box_complete` | The scope finished and no coordinate was restricted by a rational-height cutoff. |
 | `rational_height_variables` | Coordinates whose scanned or free rational values are restricted by H. |
-| `candidate_pairs`, `candidate_pairs_checked` | Total projection assignments and fully checked assignments, including any absent coordinates. |
+| `candidate_pairs`, `candidate_pairs_checked` | Total projection assignments and fully checked assignments, including any absent coordinates. In a resumed request, the checked count is the checkpoint position and includes the client's claimed prefix. |
 | `candidate_pairs_exact`, `candidate_pairs_checked_exact` | The same counts as decimal strings, preserving exact integers beyond JavaScript's safe numeric range. |
-| `stop_reason` | `time_limit`, `solution_limit`, or `search_error` when a run stops early. |
+| `stop_reason` | Continuous batches use `chunk_time`, `chunk_results`, or `chunk_assignments`; these request another batch. A solver failure uses `search_error`. Single-request mode retains `time_limit` / `solution_limit`. |
+| `scope_exhausted` | A resumable request reached the end of the scope. The client must also have a contiguous saved chain from the origin to claim overall completion. |
+| `next_cursor`, `chunk_start_cursor` | The opaque next position and the exact cursor that started this batch. Save the next cursor atomically with the batch's results. |
+| `chunk_solutions`, `chunk_assignments_checked_exact` | Results and fully checked assignments in this batch alone. |
+| `chunk_made_progress` | Whether the batch advanced an assignment or a root within an assignment. A client must pause, not spin, if a nonexhausted batch cannot advance. |
 
-For the mixed-domain example above, a completed run has `complete=true`,
-`full_box_complete=true`, and `rational_height_variables=[]`. Bounds can be
-widened to include any desired finite n/x coordinates; a full result set still
-requires the advertised scope to finish without reaching the cap or timeout.
-Completion of a finite box is not a claim that all solutions in unbounded
-integer or rational space have been found.
+For the mixed-domain example above, a completed single request has
+`complete=true`, `full_box_complete=true`, and `rational_height_variables=[]`.
+For a multibatch job, the browser or worker computes these aggregate coverage
+flags after verifying its complete chain of committed batches. Bounds can be
+widened to include any desired finite n/x coordinates. Completion of a finite
+box is not a claim that all solutions in unbounded integer or rational space
+have been found.
+
+### Continuous searches and durable progress
+
+In the main app, **Continue automatically and save progress** is enabled for
+Complete range search. The result setting controls **results per batch**, not
+the total number of results that may be found. Batches default to 20 seconds,
+250,000 projection assignments, and 2,000 solutions; whichever budget is
+reached first creates a continuation. A checkpoint includes the root position
+within an assignment, so a batch may end between two valid rational roots
+without losing or duplicating either one. Resumption seeks directly to the
+saved position; it does not scan the already completed prefix again.
+
+Results and the continuation cursor are committed together in IndexedDB.
+Only a bounded recent preview is kept in the live table. Saved batches remain
+available for selection and export, without retaining every result in React
+memory. A dropped connection retries the uncommitted batch from its saved
+checkpoint, with backoff. Persistent connection failures or storage failures
+pause the job and preserve its last successfully committed batch. Reloading
+the page offers **Resume** rather than starting expensive work automatically.
+The job keeps its original exact equation, value bounds, and domain selections;
+changing these settings creates a new search.
+
+The browser must remain open and active to request further batches. Browser
+storage capacity, clearing site data, and storage eviction still apply; the
+interface requests persistent storage where supported. For work that should
+continue with the browser closed, use the disk-backed runner below on a machine
+that remains running. The app supplies a **worker configuration** download
+with the current settings. This starts a separate worker job from the origin;
+it does not pretend an isolated browser cursor contains the earlier results.
+
+All-results CSV export streams saved batches to a file when the browser supports
+direct file writing. Other browsers can export individual saved batches. The
+disk-backed worker always streams all stored solutions to CSV. Ordinary table
+reports describe the displayed preview; they must not be used as if they were
+the full accumulated result file.
+
+The Flask-only legacy interface retains its single-request behavior and links
+to the continuous main app with the entered settings. API clients opt in with
+`resumable=1`; existing clients without this flag keep their previous behavior.
+The optional `batch_seconds` parameter accepts 1–30 and `batch_assignments`
+accepts 1–1,000,000. `solution_limit` accepts 1–10,000 **per batch**. These bounds
+protect individual web requests and do not limit the length of the chain.
+Always keep the equation, intervals, domains, H, coprimality, and zero exclusions
+unchanged when sending `resume_cursor`. The input fingerprint and cursor version
+reject incompatible continuation after a settings or search-order change.
+Cursors are positions, not signed proof of earlier computation: custom clients
+must keep their own contiguous result/checkpoint history before claiming full
+coverage. An input fingerprint does not authenticate a claimed prefix.
+
+### Running continuously without the browser
+
+The worker uses the same local parser, domain checks, and exact solver as the
+web API. It does not need a running web server, a network connection, or a new
+hosted database. Install the repository's Python requirements, then initialize
+the included example (or use the configuration downloaded from the app):
+
+```bash
+python -m pip install -r requirements.txt
+python search_runner.py init --config examples/coprime-rational-search.json --database search.sqlite
+python search_runner.py run --database search.sqlite
+```
+
+The example selects integer n/x in `[-10^20,10^20]`, noninteger rational y in
+`[1,1.10]`, and `gcd(n,x)=1`. Edit the quoted `y_min` / `y_max` strings before
+initializing to adjust the y interval. All numeric input is stored as strings
+to retain exact decimals and arbitrarily large integer bounds.
+
+The runner has no overall time, assignment, or result cap. Every completed
+batch commits its rows and exact cursor in one SQLite transaction. A crash,
+Ctrl-C, or SIGTERM may discard only the current uncommitted batch; running the
+same command again resumes the last committed checkpoint. A second worker
+cannot advance the same database concurrently. The database accumulates
+results on disk instead of accumulating them in memory. Solver errors or a
+full/unwritable disk stop safely without claiming completion.
+
+These commands inspect, export, and back up a running or paused job:
+
+```bash
+python search_runner.py status --database search.sqlite
+python search_runner.py export --database search.sqlite --output solutions.csv
+python search_runner.py backup --database search.sqlite --output search-backup.sqlite
+```
+
+CSV export includes every committed solution and writes
+`solutions.csv.metadata.json` with the exact settings and aggregate coverage
+flags from the same database snapshot. Backup produces a consistent, portable
+SQLite file that can be resumed on another machine with the same solver version.
+Use the backup command when copying an active job; copying only the main file
+while SQLite has a live write-ahead log may omit recent commits. Existing jobs,
+exports, and backup files are never silently overwritten.
+
+Optional `run` flags `--batch-seconds`, `--batch-assignments`, and
+`--batch-results` change checkpoint frequency without changing the search
+scope. `--max-batches N` is an explicit user-requested pause after N additional
+batches; omitting it continues until completion or interruption. For unattended
+work, run the command under your operating system's process supervisor on a
+machine with sufficient disk space. This repository does not provision paid
+workers or start jobs in the background after a browser closes.
+
+### What a very large range means
+
+For both integer axes in `[-10^20,10^20]`, the exact projection count is
+`40,000,000,000,000,000,000,400,000,000,000,000,000,001` assignments. Continuous
+execution removes forced termination at a batch's time or result budget; it
+does not make exhaustive brute force of that box practical. Even at a
+hypothetical billion assignments per second, the full scan would take about
+`1.27 × 10^24` years. The displayed scope count is informational and does not
+block a continuous search or restrict how far its saved position can advance.
+
+The engine prioritizes small coordinates and finds all rational roots exactly
+for each checked assignment, but cannot promise that a solution exists inside
+an arbitrarily chosen y interval. Partial searches returning no points do not
+prove the box empty. Rational scan/free coordinates still require their finite
+height scope H; removing execution caps cannot exhaust the infinitely many
+rationals in a value interval.
 
 ### Discovery engines and finite scope
 
