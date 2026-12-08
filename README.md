@@ -272,8 +272,8 @@ even through cancellation or nested division. For example, `(x-1)/(x-1)`
 still excludes `x=1`, and `1/(1/x)` still excludes `x=0`. Recognized curve
 families and elliptic seed catalogs do not replace the bounded grid.
 
-The main app continues bounded searches automatically in saved batches by
-default. A request's time, assignment, or result budget ends that batch, and
+The main app always continues bounded searches automatically in saved batches.
+A request's time, assignment, or result budget ends that batch, and
 the next batch resumes at its exact checkpoint. There is **no overall duration,
 assignment, or result cap** in this mode. A partial set is never labeled
 complete, including when a root evaluation fails or the browser stops the
@@ -302,9 +302,12 @@ have been found.
 
 ### Continuous searches and durable progress
 
-In the main app, **Continue automatically and save progress** is enabled for
-Complete range search. The result setting controls **results per batch**, not
-the total number of results that may be found. Batches default to 20 seconds,
+In the main app, Complete range searches always continue automatically and save
+progress. Older links containing `resumable=0` and saved settings containing
+`genContinuous=false` cannot turn them back into a capped single request. The
+equation, domains, exact bounds, height, coprimality, and zero exclusions are
+preserved when those older settings are loaded. The result setting controls
+**results per batch**; the accumulated result count is unlimited. Batches default to 20 seconds,
 250,000 projection assignments, and 2,000 solutions; whichever budget is
 reached first creates a continuation. A checkpoint includes the root position
 within an assignment, so a batch may end between two valid rational roots
@@ -315,11 +318,19 @@ Results and the continuation cursor are committed together in IndexedDB.
 Only a bounded recent preview is kept in the live table. Saved batches remain
 available for selection and export, without retaining every result in React
 memory. A dropped connection retries the uncommitted batch from its saved
-checkpoint, with backoff. Persistent connection failures or storage failures
-pause the job and preserve its last successfully committed batch. Reloading
-the page offers **Resume** rather than starting expensive work automatically.
+checkpoint, with backoff capped at 30 seconds. Connection failures keep retrying
+until the connection recovers or the user pauses; there is no limit on the number of retries.
+Explicit solver errors or storage failures pause the job and preserve its last
+successfully committed batch. Reloading the page offers **Resume** rather than
+starting expensive work automatically.
 The job keeps its original exact equation, value bounds, and domain selections;
 changing these settings creates a new search.
+
+If an older tab shows **The server time limit was reached**, reload `/app` and
+start the search again with the same intervals. A pre-update single-request
+search did not save resumable checkpoints; its partial result count is not a
+proof that the selected box contains no solutions. Newly started Complete
+range searches use saved continuation automatically.
 
 The browser must remain open and active to request further batches. Browser
 storage capacity, clearing site data, and storage eviction still apply; the

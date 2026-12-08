@@ -1,5 +1,40 @@
 import { expect, test } from "@playwright/test";
 
+type Solution = { n: string; x: string; y: string; exact?: boolean };
+type BoundedFixture = {
+  variable_domains: Record<"n" | "x" | "y", string>;
+  coprime_nx: boolean;
+  candidate_pairs_exact?: string;
+  rational_height_variables?: string[];
+  scope?: string;
+  normalized_equation?: string;
+  input_normalization?: string;
+};
+
+/** A full bounded protocol fixture, including the checkpoint and exact coverage contract. */
+function boundedBatch(fixture: BoundedFixture, rows: Solution[], {
+  cursor = null, start = "0", end = fixture.candidate_pairs_exact || "1", next = null, reason = "chunk_results",
+}: { cursor?: string | null; start?: string; end?: string; next?: string | null; reason?: string } = {}) {
+  const common = {
+    n_count: 1, search_scope: "bounded", resumable: true, rational_height_variables: [],
+    candidate_pairs_exact: "1", ...fixture, chunk_start_cursor: cursor,
+    chunk_start_assignment_exact: start, coverage_from_origin: cursor === null,
+  };
+  return [
+    { ...common, type: "start", assignments_checked_exact: start },
+    { type: "solutions", data: rows },
+    {
+      ...common, type: "done", next_cursor: next, chunk_solutions: rows.length,
+      assignments_checked_exact: end, candidate_pairs_checked_exact: end,
+      chunk_assignments_checked_exact: (BigInt(end) - BigInt(start)).toString(),
+      chunk_made_progress: end !== start || rows.length > 0, scope_exhausted: next === null,
+      complete: cursor === null && next === null,
+      full_box_complete: cursor === null && next === null && common.rational_height_variables.length === 0,
+      stop_reason: next === null ? undefined : reason,
+    },
+  ];
+}
+
 const exactMap = {
   family: "eqref_1_71_mordell_weil_fibration",
   forward: "X=-2*x; Y=y",
@@ -70,7 +105,6 @@ test("EXACT MAP opens the verified forward and inverse formulas", async ({
 
   await page.goto("/app");
   await page.getByRole("button", { name: "General Diophantine" }).click();
-  await page.getByRole("checkbox", { name: "Continue automatically and save progress" }).uncheck();
   await page.getByLabel("Search mode", { exact: true }).selectOption("discovery");
   await page.getByRole("button", { name: /Run Search/ }).click();
 
@@ -106,11 +140,11 @@ test("General search sends per-variable domains and preserves them in history an
     const url = new URL(route.request().url());
     if (url.pathname === "/api/diophantine") {
       searches.push(url.searchParams);
-      const events = [
-        { type: "start", n_count: 1, scope: "All coordinates obey their inclusive intervals; n and x are integers; y is a rational non-integer; gcd(n,x)=1.", variable_domains: { n: "integer", x: "integer", y: "rational" }, coprime_nx: true, search_scope: "bounded", candidate_pairs: Number(exactCandidateCount), candidate_pairs_exact: exactCandidateCount, rational_height_variables: [] },
-        { type: "solutions", data: [{ n: "13", x: "-144", y: "695/756", exact: true }] },
-        { type: "done", search_scope: "bounded", complete: true, full_box_complete: true, total_solutions: 1, candidate_pairs: Number(exactCandidateCount), candidate_pairs_exact: exactCandidateCount, candidate_pairs_checked: Number(exactCandidateCount), candidate_pairs_checked_exact: exactCandidateCount },
-      ];
+      const events = boundedBatch({
+        scope: "All coordinates obey their inclusive intervals; n and x are integers; y is a rational non-integer; gcd(n,x)=1.",
+        variable_domains: { n: "integer", x: "integer", y: "rational" }, coprime_nx: true,
+        candidate_pairs_exact: exactCandidateCount,
+      }, [{ n: "13", x: "-144", y: "695/756", exact: true }]);
       await route.fulfill({
         status: 200,
         contentType: "text/event-stream",
@@ -123,7 +157,6 @@ test("General search sends per-variable domains and preserves them in history an
 
   await page.goto("/app");
   await page.getByRole("button", { name: "General Diophantine" }).click();
-  await page.getByRole("checkbox", { name: "Continue automatically and save progress" }).uncheck();
   const equation = "y^2 = 1 + (36*n^3 + 54*n^2 + 27*n - 58)/(x*(6*n+3+x)^2)";
   await page.locator("#gen-eq").fill(equation);
   const nDomain = page.getByLabel("n domain", { exact: true });
@@ -150,7 +183,7 @@ test("General search sends per-variable domains and preserves them in history an
   await page.locator("#gen-y-min").fill("-1");
   await page.locator("#gen-y-max").fill("1");
   await page.getByLabel("Rational height H", { exact: true }).fill("1");
-  await page.getByLabel("Result cap", { exact: true }).fill("100");
+  await page.getByLabel("Results per batch", { exact: true }).fill("100");
   await page.getByRole("button", { name: /Run Search/ }).click();
   await expect.poll(() => searches.length).toBe(1);
   const query = searches[0];
@@ -161,6 +194,7 @@ test("General search sends per-variable domains and preserves them in history an
   expect(query.get("prefer_integer_y")).toBe("0");
   expect(query.get("n_denom")).toBe("1");
   expect(query.get("search_scope")).toBe("bounded");
+  expect(query.get("resumable")).toBe("1");
   expect(query.get("projection_mode")).toBe("adaptive");
   expect(query.get("deep_engine")).toBe("off");
   expect(query.get("n_min")).toBe("13");
@@ -172,7 +206,7 @@ test("General search sends per-variable domains and preserves them in history an
   expect(query.get("rational_height")).toBe("1");
   expect(query.get("solution_limit")).toBe("100");
   await expect(page.getByRole("cell", { name: "695/756", exact: true })).toBeVisible();
-  await expect(page.locator(".status-area")).toHaveText("Range search complete — 1 solution found.");
+  await expect(page.locator(".status-area")).toHaveText("Range search complete — 1 solutions saved.");
   await expect(page.locator(".progress-bar-fill")).toHaveAttribute("style", "width: 100%;");
 
   await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("ecs-search-history") || "[]")[0]?.genCoprimeNX)).toBe(true);
@@ -187,7 +221,7 @@ test("General search sends per-variable domains and preserves them in history an
   await expect(coprime).toBeDisabled();
   await expect(coprime).not.toBeChecked();
   const downloadPromise = page.waitForEvent("download");
-  await page.getByRole("button", { name: /Export CSV/ }).click();
+  await page.getByRole("button", { name: "Export preview CSV", exact: true }).click();
   const download = await downloadPromise;
   const stream = await download.createReadStream();
   let csv = "";
@@ -204,10 +238,10 @@ test("General search sends per-variable domains and preserves them in history an
   await expect(yDomain).toHaveValue("rational");
   await expect(coprime).toBeChecked();
   await expect(page.getByLabel("Search mode", { exact: true })).toHaveValue("bounded");
-  await expect(page.getByLabel("Result cap", { exact: true })).toHaveValue("100");
+  await expect(page.getByLabel("Results per batch", { exact: true })).toHaveValue("100");
 });
 
-test("Shared General search defaults to complete ranges and exposes the cap for integer domains", async ({ page }) => {
+test("Shared General search defaults to continuous ranges and exposes the batch size for integer domains", async ({ page }) => {
   let query: URLSearchParams | undefined;
   await page.route("**/api/**", async route => {
     const url = new URL(route.request().url());
@@ -216,10 +250,8 @@ test("Shared General search defaults to complete ranges and exposes the cap for 
       await route.fulfill({
         status: 200,
         contentType: "text/event-stream",
-        body: [
-          { type: "start", n_count: 1, variable_domains: { n: "integer", x: "integer", y: "integer" }, coprime_nx: true, search_scope: "bounded" },
-          { type: "done", search_scope: "bounded", complete: true, full_box_complete: true, total_solutions: 0 },
-        ].map(event => `data: ${JSON.stringify(event)}\n\n`).join(""),
+        body: boundedBatch({ variable_domains: { n: "integer", x: "integer", y: "integer" }, coprime_nx: true }, [])
+          .map(event => `data: ${JSON.stringify(event)}\n\n`).join(""),
       });
       return;
     }
@@ -227,13 +259,12 @@ test("Shared General search defaults to complete ranges and exposes the cap for 
   });
   const params = new URLSearchParams({ eq: "n+x=0", n_domain: "integer", x_domain: "integer", y_domain: "integer", coprime_nx: "1" });
   await page.goto(`/app?${params}`);
-  await page.getByRole("checkbox", { name: "Continue automatically and save progress" }).uncheck();
   await expect(page.getByLabel("n domain", { exact: true })).toHaveValue("integer");
   await expect(page.getByLabel("x domain", { exact: true })).toHaveValue("integer");
   await expect(page.getByLabel("y domain", { exact: true })).toHaveValue("integer");
   await expect(page.getByRole("checkbox", { name: "Require gcd(n, x) = 1" })).toBeChecked();
   await expect(page.getByLabel("Rational height H", { exact: true })).toBeHidden();
-  await expect(page.getByLabel("Result cap", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Results per batch", { exact: true })).toBeVisible();
   await expect(page.locator("#gen-y-min")).toBeVisible();
   await expect(page.locator("#gen-y-max")).toBeVisible();
   expect(query).toBeUndefined();
@@ -241,7 +272,8 @@ test("Shared General search defaults to complete ranges and exposes the cap for 
   await expect.poll(() => query?.get("point_type")).toBe("integer");
   expect(query?.get("coprime_nx")).toBe("1");
   expect(query?.get("search_scope")).toBe("bounded");
-  await expect(page.locator(".status-area")).toHaveText("Range search complete — 0 solutions found.");
+  expect(query?.get("resumable")).toBe("1");
+  await expect(page.locator(".status-area")).toHaveText("Range search complete — 0 solutions saved.");
   await expect(page.locator(".progress-bar-fill")).toHaveAttribute("style", "width: 100%;");
   const proofButton = page.getByRole("button", { name: /Attempt rigorous proof of infeasibility/ });
   await expect(proofButton).toBeVisible();
@@ -266,11 +298,11 @@ test("General search preserves exact decimal, scientific and fraction bounds and
     if (url.pathname === "/api/diophantine") {
       searches.push(url.searchParams);
       const calibrationInRange = url.searchParams.get("y_min") !== "1.02";
-      const events = [
-        { type: "start", n_count: 1, search_scope: "bounded", variable_domains: { n: "integer", x: "integer", y: "rational" }, coprime_nx: false, normalized_equation: normalizedEquation, input_normalization: normalizationNote, scope: "Inclusive exact bounds for all coordinates; roots in y have no height cap." },
-        { type: "solutions", data: calibrationInRange ? [{ n: "2", x: "16", y: "63/62", exact: true }] : [] },
-        { type: "done", search_scope: "bounded", complete: false, full_box_complete: false, stop_reason: calibrationInRange ? "solution_limit" : "time_limit", total_solutions: calibrationInRange ? 1 : 0, normalized_equation: normalizedEquation, input_normalization: normalizationNote },
-      ];
+      const events = boundedBatch({
+        variable_domains: { n: "integer", x: "integer", y: "rational" }, coprime_nx: false,
+        normalized_equation: normalizedEquation, input_normalization: normalizationNote,
+        scope: "Inclusive exact bounds for all coordinates; roots in y have no height cap.",
+      }, calibrationInRange ? [{ n: "2", x: "16", y: "63/62", exact: true }] : []);
       await route.fulfill({ status: 200, contentType: "text/event-stream", body: events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("") });
       return;
     }
@@ -279,7 +311,6 @@ test("General search preserves exact decimal, scientific and fraction bounds and
 
   await page.goto("/app");
   await page.getByRole("button", { name: "General Diophantine" }).click();
-  await page.getByRole("checkbox", { name: "Continue automatically and save progress" }).uncheck();
   await expect(page.locator("#gen-y-min")).toHaveValue("1");
   await expect(page.locator("#gen-y-max")).toHaveValue("1.10");
   await page.locator(".examples-accordion > summary").click();
@@ -298,7 +329,7 @@ test("General search preserves exact decimal, scientific and fraction bounds and
   await coprime.uncheck();
   await page.locator("#gen-eq").fill(rawEquation);
   await page.locator("#gen-y-min").fill("1/1");
-  await page.getByLabel("Result cap", { exact: true }).fill("1");
+  await page.getByLabel("Results per batch", { exact: true }).fill("1");
   const interpreted = page.getByRole("note", { name: "Interpreted equation" });
   await expect(interpreted.getByText(normalizedEquation, { exact: true })).toBeVisible();
   await expect(page.locator("#gen-eq")).toHaveValue(rawEquation);
@@ -318,7 +349,7 @@ test("General search preserves exact decimal, scientific and fraction bounds and
   await page.locator("#gen-eq").fill("y=2");
   await expect(interpreted).toBeHidden();
   const downloadPromise = page.waitForEvent("download");
-  await page.getByRole("button", { name: /Export CSV/ }).click();
+  await page.getByRole("button", { name: "Export preview CSV", exact: true }).click();
   const stream = await (await downloadPromise).createReadStream();
   if (!stream) throw new Error("CSV download was not readable");
   let csv = "";
@@ -357,7 +388,7 @@ test("General search preserves exact decimal, scientific and fraction bounds and
   for (let run = 2; run <= 3; run++) {
     await page.getByRole("button", { name: /Run Search/ }).click();
     await expect.poll(() => searches.length).toBe(run);
-    await expect(page.locator(".status-area")).toHaveText("Partial results — 0 solutions found.");
+    await expect(page.locator(".status-area")).toHaveText("Range search complete — 0 solutions saved.");
     expect(searches[run - 1].get("y_min")).toBe("1.02");
     expect(searches[run - 1].get("y_max")).toBe("1.08");
     await expect(page.locator("#gen-y-min")).toHaveValue("1.02");
@@ -370,7 +401,7 @@ test(`General search rejects a solver that does not confirm the requested ${miss
   await page.route("**/api/**", async route => {
     if (new URL(route.request().url()).pathname === "/api/diophantine") {
       const events = [
-        { type: "start", n_count: 1, ...(missingContract === "bounded scope" ? { variable_domains: { n: "integer", x: "integer", y: "rational" }, coprime_nx: false } : {}) },
+        { type: "start", n_count: 1, resumable: true, ...(missingContract === "bounded scope" ? { variable_domains: { n: "integer", x: "integer", y: "rational" }, coprime_nx: false } : { search_scope: "bounded", coprime_nx: false }) },
         { type: "solutions", data: [{ n: "1/2", x: "2/3", y: "5/7" }] },
         { type: "done", complete: true, total_solutions: 1 },
       ];
@@ -381,42 +412,33 @@ test(`General search rejects a solver that does not confirm the requested ${miss
   });
   await page.goto("/app");
   await page.getByRole("button", { name: "General Diophantine" }).click();
-  await page.getByRole("checkbox", { name: "Continue automatically and save progress" }).uncheck();
   await page.getByLabel("n domain", { exact: true }).selectOption("integer");
   await page.getByLabel("x domain", { exact: true }).selectOption("integer");
   await page.getByLabel("y domain", { exact: true }).selectOption("rational");
   await page.getByRole("button", { name: /Run Search/ }).click();
-  await expect(page.getByText("The solver service needs an update before it can honor the selected domains and search mode. Please retry after it is updated.")).toBeVisible();
+  await expect(page.getByText("The solver service needs an update before it can continue saved searches with these domains. Saved progress has been kept.")).toBeVisible();
   await expect(page.getByRole("cell", { name: "5/7", exact: true })).toBeHidden();
   await expect(page.getByRole("button", { name: /Run Search/ })).toBeEnabled();
 });
 }
 
-for (const outcome of [
-  { name: "result cap", complete: false, stopReason: "solution_limit", warning: "The result cap was reached." },
-  { name: "time limit", complete: false, stopReason: "time_limit", warning: "The server time limit was reached." },
-  { name: "missing completion confirmation", complete: undefined, stopReason: undefined, warning: "The service did not confirm" },
-  { name: "height-limited completion", complete: true, stopReason: undefined, warning: undefined },
-] as const) {
-  test(`General search reports ${outcome.name} without claiming full box coverage`, async ({ page }) => {
+for (const reason of ["chunk_results", "chunk_time", "complete"] as const) {
+  test(`General search handles ${reason} and retains the exact finite-height scope`, async ({ page }) => {
+    const searches: URLSearchParams[] = [];
     await page.route("**/api/**", async route => {
-      if (new URL(route.request().url()).pathname === "/api/diophantine") {
-        const events = [
-          {
-            type: "start", n_count: 10, candidate_pairs: 10,
-            search_scope: "bounded", variable_domains: { n: "all", x: "all", y: "all" }, coprime_nx: false,
-            rational_height_variables: ["n", "x"],
-            scope: "Inclusive value intervals; rational n and x have height at most H. Higher-height fractions are outside this finite scope.",
-          },
-          { type: "solutions", data: [{ n: "1", x: "1/2", y: "3/2", exact: true }] },
-          { type: "progress", pct: 100, assignments_checked: 3, solutions: 1 },
-          {
-            type: "done", search_scope: "bounded", complete: outcome.complete,
-            full_box_complete: false, stop_reason: outcome.stopReason,
-            candidate_pairs: 10, candidate_pairs_checked: outcome.complete ? 10 : 3,
-            rational_height_variables: ["n", "x"], total_solutions: 1,
-          },
-        ];
+      const url = new URL(route.request().url());
+      if (url.pathname === "/api/diophantine") {
+        searches.push(url.searchParams);
+        const cursor = url.searchParams.get("resume_cursor");
+        const fixture = {
+          variable_domains: { n: "all", x: "all", y: "all" }, coprime_nx: false,
+          candidate_pairs_exact: "10", rational_height_variables: ["n", "x"],
+          scope: "Inclusive value intervals; rational n and x have height at most H. Higher-height fractions are outside this finite scope.",
+        };
+        const events = boundedBatch(fixture, cursor ? [] : [{ n: "1", x: "1/2", y: "3/2", exact: true }], {
+          cursor, start: cursor ? "3" : "0", end: cursor || reason === "complete" ? "10" : "3",
+          next: cursor || reason === "complete" ? null : "after-three", reason,
+        });
         await route.fulfill({ status: 200, contentType: "text/event-stream", body: events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("") });
         return;
       }
@@ -424,22 +446,45 @@ for (const outcome of [
     });
     await page.goto("/app");
     await page.getByRole("button", { name: "General Diophantine" }).click();
-  await page.getByRole("checkbox", { name: "Continue automatically and save progress" }).uncheck();
     await page.locator("#gen-eq").fill("y=n+x");
     await page.locator("#gen-y-min").fill("-2");
     await page.locator("#gen-y-max").fill("2");
     await page.getByRole("button", { name: /Run Search/ }).click();
-    const label = outcome.complete ? "Finite search scope complete" : "Partial results";
-    await expect(page.locator(".status-area")).toHaveText(`${label} — 1 solution found.`);
-    await expect(page.locator(".status-area")).toHaveClass(outcome.complete ? /status-done/ : /status-warn/);
-    await expect(page.locator(".progress-bar-fill")).toHaveAttribute("style", outcome.complete ? "width: 100%;" : "width: 99.9%;");
+    await expect(page.locator(".status-area")).toHaveText("Finite search scope complete — 1 solutions saved.");
+    await expect(page.locator(".status-area")).toHaveClass(/status-done/);
+    await expect(page.locator(".progress-bar-fill")).toHaveAttribute("style", "width: 100%;");
     await expect(page.locator(".exact-scope-banner")).toContainText("Higher-height fractions are outside this finite scope.");
     await expect(page.getByRole("cell", { name: "3/2", exact: true })).toBeVisible();
-    if (outcome.warning) await expect(page.locator(".warning-banner")).toContainText(outcome.warning);
-    else await expect(page.locator(".warning-banner")).toBeHidden();
-    await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("ecs-search-history") || "[]")[0]?.searchComplete)).toBe(outcome.complete === true);
+    await expect(page.locator(".warning-banner")).toBeHidden();
+    expect(searches).toHaveLength(reason === "complete" ? 1 : 2);
+    expect(searches.every(query => query.get("resumable") === "1")).toBe(true);
+    if (reason !== "complete") expect(searches[1].get("resume_cursor")).toBe("after-three");
+    await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("ecs-search-history") || "[]")[0]?.searchComplete)).toBe(true);
     const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("ecs-search-history") || "[]")[0]);
-    expect(saved).toMatchObject({ genSearchScope: "bounded", fullBoxComplete: false, rationalHeightVariables: ["n", "x"], assignmentsChecked: outcome.complete ? 10 : 3, candidatePairs: 10 });
-    if (outcome.stopReason) expect(saved.stopReason).toBe(outcome.stopReason);
+    expect(saved).toMatchObject({ genSearchScope: "bounded", fullBoxComplete: false, rationalHeightVariables: ["n", "x"], assignmentsChecked: "10", candidatePairs: "10" });
   });
 }
+
+test("General search cannot commit a batch missing completion confirmation", async ({ page }) => {
+  await page.route("**/api/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/diophantine") {
+      const events = boundedBatch({ variable_domains: { n: "all", x: "all", y: "all" }, coprime_nx: false, candidate_pairs_exact: "10", rational_height_variables: ["n", "x"] }, [{ n: "1", x: "1/2", y: "3/2" }]);
+      const incomplete = events.map(event => event.type === "done" ? { ...event, scope_exhausted: undefined, complete: undefined } : event);
+      await route.fulfill({ status: 200, contentType: "text/event-stream", body: incomplete.map(event => `data: ${JSON.stringify(event)}\n\n`).join("") });
+      return;
+    }
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: false }) });
+  });
+  await page.goto("/app");
+  await page.getByRole("button", { name: "General Diophantine" }).click();
+  await page.locator("#gen-eq").fill("y=n+x");
+  await page.locator("#gen-y-min").fill("-2");
+  await page.locator("#gen-y-max").fill("2");
+  await page.getByRole("button", { name: /Run Search/ }).click();
+  await expect(page.locator(".status-area")).toContainText("The solver could not finish this batch. Saved progress has been kept");
+  await expect(page.locator(".status-area")).toHaveClass(/status-warn/);
+  await expect(page.getByRole("button", { name: "Resume saved search", exact: true })).toBeEnabled();
+  await expect(page.locator(".continuous-search-panel")).toContainText("0 completed batches");
+  await expect(page.getByRole("cell", { name: "3/2", exact: true })).toBeHidden();
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("ecs-search-history") || "[]")[0]?.searchComplete)).toBe(false);
+});

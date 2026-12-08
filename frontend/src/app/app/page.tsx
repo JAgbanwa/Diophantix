@@ -506,7 +506,6 @@ export default function SolverPage() {
   const [genRationalHeight, setGenRationalHeight] = useState("12");
   const [genSolutionLimit, setGenSolutionLimit] = useState("2000");
   const [genSearchScope, setGenSearchScope] = useState<GeneralSearchScope>("bounded");
-  const [genContinuous, setGenContinuous] = useState(true);
   const [genProjectionMode, setGenProjectionMode] = useState<"adaptive"|"all">("all");
   const [genPreferIntegerY, setGenPreferIntegerY] = useState(true);
   const [deepEngine, setDeepEngine] = useState<"off"|"native"|"auto"|"sage">("auto");
@@ -676,7 +675,6 @@ export default function SolverPage() {
       if (p.get("rational_height")) setGenRationalHeight(p.get("rational_height")!);
       if (p.get("solution_limit")) setGenSolutionLimit(p.get("solution_limit")!);
       setGenSearchScope(p.get("search_scope") === "discovery" ? "discovery" : "bounded");
-      setGenContinuous(p.get("resumable") !== "0");
       if (p.has("projection_mode")) setGenProjectionMode(p.get("projection_mode") === "all" ? "all" : "adaptive");
       if (p.has("prefer_integer_y")) setGenPreferIntegerY(p.get("prefer_integer_y") !== "0");
       const sharedEngine = p.get("deep_engine");
@@ -964,7 +962,8 @@ export default function SolverPage() {
       rational_height: genRationalHeight,
       solution_limit: genSolutionLimit,
       search_scope: genSearchScope,
-      resumable: genSearchScope === "bounded" && genContinuous ? "1" : "0",
+      // Older shared links may contain resumable=0. Range searches always use saved batches.
+      resumable: genSearchScope === "bounded" ? "1" : "0",
       projection_mode: genSearchScope === "bounded" ? "adaptive" : genProjectionMode,
       prefer_integer_y: genPreferIntegerY && genDomains.y !== "rational" ? "1" : "0",
       deep_engine: genSearchScope === "bounded" ? "off" : deepEngine,
@@ -1018,7 +1017,6 @@ export default function SolverPage() {
       rememberSavedSearch(saved);
       searchMetaRef.current = { ...saved.meta };
       loadHistoryItem(saved.meta as unknown as HistoryItem);
-      setGenContinuous(true);
       showSavedRows(rows);
       setIsSearching(false); setWarning("");
       setSearchScope(String(saved.meta.scope || ""));
@@ -1102,7 +1100,7 @@ export default function SolverPage() {
     previous?.pause();
     searchGenerationRef.current++;
     loadHistoryItem(savedSearch.meta as unknown as HistoryItem);
-    setGenContinuous(true); setIsSearching(true); setWarning("");
+    setIsSearching(true); setWarning("");
     await launchContinuousSearch(savedSearch.url, savedSearch.meta, savedSearch);
   }
 
@@ -1186,7 +1184,7 @@ export default function SolverPage() {
       genEq: genEq.trim(), genXMin, genXMax, genYMin, genYMax,
       genPointType, genRationalHeight, genSolutionLimit,
       genDomains: { ...genDomains }, genCoprimeNX, genVarMode,
-      genSearchScope, genContinuous, continuous: solverMode === "gen" && genSearchScope === "bounded" && genContinuous, searchComplete: false, fullBoxComplete: false,
+      genSearchScope, genContinuous: genSearchScope === "bounded", continuous: solverMode === "gen" && genSearchScope === "bounded", searchComplete: false, fullBoxComplete: false,
       genProjectionMode, genPreferIntegerY,
       deepEngine, descentDepth, proofCertificate, threeDescent,
       skipZeroN, skipZeroX, startedAt: Date.now(),
@@ -1197,7 +1195,7 @@ export default function SolverPage() {
     setStatusMsg(t("status-starting")); setStatusCls("status-running");
 
     const url = solverMode === "gen" ? buildDiophURL() : buildSearchURL();
-    if (solverMode === "gen" && genSearchScope === "bounded" && genContinuous) {
+    if (solverMode === "gen" && genSearchScope === "bounded") {
       void launchContinuousSearch(url, searchMetaRef.current);
       return;
     }
@@ -1303,9 +1301,13 @@ export default function SolverPage() {
             const reason = msg.stop_reason === "search_error"
               ? "The solver stopped because of an error. The results are partial."
               : msg.stop_reason === "solution_limit"
-              ? "The result cap was reached. Raise the cap and rerun to cover more of this search scope."
+              ? solverMode === "gen"
+                ? "This discovery request reached its result cap. Select Complete range search to continue automatically in saved batches."
+                : "The result cap was reached. Raise the cap and rerun to cover more of this search scope."
               : msg.stop_reason === "time_limit" || msg.timed_out
-                ? "The server time limit was reached. Narrow the intervals to complete a smaller search."
+                ? solverMode === "gen"
+                  ? "This discovery request reached its server time limit. Select Complete range search to continue automatically in saved batches."
+                  : "The server time limit was reached. Narrow the intervals to complete a smaller search."
                 : "The service did not confirm that the stated search scope was completed.";
             setWarning(previous => msg.stop_reason === "search_error" && previous ? `${reason} ${previous}` : reason);
           }
@@ -1367,7 +1369,7 @@ export default function SolverPage() {
       xStartExpr, xEndExpr, xStepExpr, skipZeroN, skipZeroX,
       genEq, genXMin, genXMax, genYMin, genYMax,
       genPointType, genRationalHeight, genSolutionLimit,
-      genSearchScope, genContinuous,
+      genSearchScope,
       genDomains, genCoprimeNX, genCanRequireCoprime,
       genProjectionMode, genPreferIntegerY, deepEngine, descentDepth,
       proofCertificate, threeDescent]);
@@ -1446,7 +1448,6 @@ export default function SolverPage() {
       setGenRationalHeight(h.genRationalHeight || "12");
       setGenSolutionLimit(h.genSolutionLimit || "2000");
       setGenSearchScope(h.genSearchScope || "discovery");
-      setGenContinuous(h.genContinuous !== false);
       setGenProjectionMode(h.genProjectionMode || "all");
       setGenPreferIntegerY(h.genPreferIntegerY ?? true);
     } else {
@@ -2776,11 +2777,7 @@ ${tableRows}
                   <><p className="hint">
                     Every returned value stays inside its inclusive n, x and y interval. Bounds accept exact decimals, scientific notation such as 1e20, or fractions such as 11/10. Integer domains scan only integers in the interval. Scanned rational coordinates also obey H; solved roots have no H cap. Requires a polynomial or rational-polynomial equation.
                   </p>
-                  <label className="checkbox-row">
-                    <input type="checkbox" checked={genContinuous} onChange={event => setGenContinuous(event.target.checked)} />
-                    <span>Continue automatically and save progress</span>
-                  </label>
-                  <p className="hint">Continuous searches resume between requests without a total time or result cap. Results and progress are saved in this browser; keep the tab open to compute.</p>
+                  <p className="hint" id="general-continuation-hint">Range searches always continue automatically in saved batches, without a total time or result cap. Results and progress are saved in this browser; keep the tab open to compute. Pause when needed and resume from the last saved checkpoint.</p>
                   <button className="btn btn-ghost btn-sm" type="button" onClick={() => downloadText(workerSettings({ url: buildDiophURL() }), "diophantix-worker-settings.json")}>Download current settings for worker</button>
                   </>
                 )}
@@ -2804,7 +2801,7 @@ ${tableRows}
                         />
                       </div>}
                       <div className="range-field">
-                        <label className="param-label" htmlFor="gen-solution-limit">{genSearchScope === "bounded" && genContinuous ? "Results per batch" : "Result cap"}</label>
+                        <label className="param-label" htmlFor="gen-solution-limit">{genSearchScope === "bounded" ? "Results per batch" : "Result cap"}</label>
                         <input
                           id="gen-solution-limit"
                           className="num-input"

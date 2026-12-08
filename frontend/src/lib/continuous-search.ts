@@ -253,7 +253,10 @@ export class ContinuousSearch {
   private retry() {
     this.closeConnection();
     if (!this.running) return;
-    if (++this.retries > 6) { this.pause("Connection unavailable. Saved progress is safe; resume when the connection returns."); return; }
+    // Failures change the retry delay, never how far a search may continue.
+    // Saturation keeps the backoff arithmetic bounded during long outages.
+    // pause() and unmount still cancel the timer and close the connection.
+    this.retries = Math.min(this.retries + 1, 6);
     const delay = Math.min(30, 2 ** (this.retries - 1));
     this.callbacks.phase("retrying", `Connection interrupted. Retrying the uncommitted batch in ${delay}s; saved progress is safe.`, this.saved);
     this.timer = setTimeout(() => { this.timer = null; if (this.running) this.openBatch(); }, delay * 1000);
